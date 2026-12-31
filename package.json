@@ -2,7 +2,7 @@
   "name": "jrxml-band-designer",
   "displayName": "Designer JRXML",
   "description": "Designer visual de relatórios JRXML: bandas, inspector, paleta e propriedades",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "alphacare-local",
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/Pauloengcomp/jrxml-designer.git" },

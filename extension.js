@@ -12,7 +12,7 @@ function activeUri() {
 function html(webview, root, layout) {
   const nonce = crypto.randomBytes(16).toString('base64');
   const media = (name) => webview.asWebviewUri(vscode.Uri.joinPath(root, 'media', name));
-  const scripts = ['model.js', 'schema.js', 'canvas.js', 'panels.js', 'layout.js', 'main.js'];
+  const scripts = ['model.js', 'schema.js', 'crosstab.js', 'canvas.js', 'panels.js', 'layout.js', 'main.js'];
   return `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}'">
 <link rel="stylesheet" href="${media('style.css')}"></head><body data-layout="${encodeURIComponent(JSON.stringify(layout))}">

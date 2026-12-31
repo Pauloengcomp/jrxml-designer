@@ -2,6 +2,7 @@
 (function (global) {
   const J = typeof module === 'object' ? require('./model.js') : global.J;
 
+  const CONTENT = ['break', 'line', 'rectangle', 'ellipse', 'image', 'staticText', 'textField', 'subreport', 'elementGroup', 'crosstab', 'frame', 'componentElement', 'genericElement'];
   const ORDER = {
     jasperReport: ['property', 'import', 'template', 'reportFont', 'style', 'subDataset', 'scriptlet', 'parameter', 'queryString', 'field', 'sortField', 'variable', 'filterExpression', 'group', 'background', 'title', 'pageHeader', 'columnHeader', 'detail', 'columnFooter', 'pageFooter', 'lastPageFooter', 'summary', 'noData'],
     group: ['groupExpression', 'groupHeader', 'groupFooter'],
@@ -13,14 +14,22 @@
     line: ['reportElement', 'graphicElement'],
     rectangle: ['reportElement', 'graphicElement'],
     ellipse: ['reportElement', 'graphicElement'],
-    frame: ['reportElement', 'box', 'elementGroup'],
+    frame: ['reportElement', 'box', ...CONTENT],
     textElement: ['font', 'paragraph'],
     graphicElement: ['pen'],
     box: ['pen', 'topPen', 'leftPen', 'bottomPen', 'rightPen'],
     style: ['pen', 'box', 'paragraph', 'conditionalStyle'],
     parameter: ['property', 'parameterDescription', 'defaultValueExpression'],
     variable: ['variableExpression', 'initialValueExpression'],
-    subreport: ['reportElement', 'parametersMapExpression', 'subreportParameter', 'connectionExpression', 'dataSourceExpression', 'returnValue', 'subreportExpression']
+    subreport: ['reportElement', 'parametersMapExpression', 'subreportParameter', 'connectionExpression', 'dataSourceExpression', 'returnValue', 'subreportExpression'],
+    crosstab: ['reportElement', 'crosstabParameter', 'parametersMapExpression', 'crosstabDataset', 'crosstabHeaderCell', 'rowGroup', 'columnGroup', 'measure', 'crosstabCell', 'whenNoDataCell'],
+    crosstabDataset: ['dataset'],
+    dataset: ['incrementWhenExpression', 'datasetRun'],
+    datasetRun: ['parametersMapExpression', 'datasetParameter', 'connectionExpression', 'dataSourceExpression'],
+    rowGroup: ['bucket', 'crosstabRowHeader', 'crosstabTotalRowHeader'],
+    columnGroup: ['bucket', 'crosstabColumnHeader', 'crosstabTotalColumnHeader'],
+    bucket: ['bucketExpression', 'orderByExpression', 'comparatorExpression'],
+    cellContents: ['box', ...CONTENT]
   };
   const SECTIONS = ORDER.jasperReport.slice(ORDER.jasperReport.indexOf('background'));
   const PALETTE = [
@@ -28,7 +37,7 @@
     ['image', 'Image', '▧', 100, 50], ['line', 'Line', '╱', 150, 1],
     ['rectangle', 'Rectangle', '▭', 100, 30], ['ellipse', 'Ellipse', '◯', 60, 40],
     ['frame', 'Frame', '⊞', 200, 60], ['subreport', 'Subreport', '❐', 200, 60],
-    ['break', 'Break', '⇟', 100, 1],
+    ['break', 'Break', '⇟', 100, 1], ['crosstab', 'Crosstab', '▦', 400, 60],
     ['date', 'Data atual', 'D', 100, 20], ['page', 'Nº da página', '#', 80, 20], ['total', 'Total de páginas', 'N', 80, 20]
   ];
   const TEXT_CLASSES = ['String', 'Boolean', 'Byte', 'Double', 'Float', 'Integer', 'Long', 'Short', 'Number'].map((x) => `java.lang.${x}`)
@@ -79,8 +88,8 @@
   function resolveStyle(report, node) {
     const styles = J.all(report, 'style');
     const re = reportElement(node);
-    let style = styles.find((s) => J.get(s, 'name') === J.get(re, 'style'));
-    if (!style && !J.get(re, 'style')) style = styles.find((s) => J.get(s, 'isDefault') === 'true');
+    let style = styles.find((s) => J.get(s, 'name') === J.get(re || node, 'style'));
+    if (!style && !J.get(re || node, 'style')) style = styles.find((s) => J.get(s, 'isDefault') === 'true');
     const chain = [];
     while (style && !chain.includes(style)) {
       chain.unshift(style);

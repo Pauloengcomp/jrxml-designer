@@ -8,27 +8,78 @@
   let layout = { width: 0, height: 0, left: 0, bands: [], items: [] };
   let cancelDrag = null;
 
+  const collect = (items, band, parent, ox, oy) => S.elements(parent).forEach((el) => {
+    const re = S.reportElement(el);
+    const item = { node: el, band, parent, ox, oy, x: ox + num(get(re, 'x')), y: oy + num(get(re, 'y')), w: num(get(re, 'width')), h: num(get(re, 'height')) };
+    items.push(item);
+    if (el.name === 'frame') collect(items, band, el, item.x, item.y);
+    const list = el.name === 'componentElement' && kid(kid(el, 'list'), 'listContents');
+    if (list) collect(items, band, list, item.x, item.y);
+  });
+
+  // cada célula do crosstab faz o papel de uma banda
+  function crosstabLayout(ct, x0, y0) {
+    const grid = C.geometry(ct);
+    const items = [];
+    const bands = grid.cells.map((c, i) => {
+      const missing = !c.node;
+      // nó de mentira: a célula aparece, mas só entra no XML quando for usada
+      const band = { ...c, missing, node: c.node || { path: `new:${i}`, name: 'cellContents', kids: [], attrs: {}, parts: [] }, x: x0 + c.x, y: y0 + c.y };
+      if (!missing) collect(items, band, c.node, band.x, band.y);
+      return band;
+    });
+    return { grid, bands, items };
+  }
+
   function measure() {
     const r = App.draft.report;
+    if (App.ct) {
+      const { grid, bands, items } = crosstabLayout(App.ct, 20, 20);
+      const right = Math.max(...bands.map((b) => b.x + b.w));
+      const bottom = Math.max(...bands.map((b) => b.y + b.h));
+      layout = { left: 0, width: right + 20, height: bottom + 20, bands, items, grid };
+      return;
+    }
     const left = num(get(r, 'leftMargin'), 20);
     const width = num(get(r, 'pageWidth'), 595);
     let y = num(get(r, 'topMargin'), 30);
     const items = [];
     const bands = S.bands(r).map(({ node, label }) => {
       const band = { node, label, x: left, y, w: width - left - num(get(r, 'rightMargin'), 20), h: num(get(node, 'height')) };
-      const add = (parent, ox, oy) => S.elements(parent).forEach((el) => {
-        const re = S.reportElement(el);
-        const item = { node: el, band, parent, ox, oy, x: ox + num(get(re, 'x')), y: oy + num(get(re, 'y')), w: num(get(re, 'width')), h: num(get(re, 'height')) };
-        items.push(item);
-        if (el.name === 'frame') add(el, item.x, item.y);
-        const list = el.name === 'componentElement' && kid(kid(el, 'list'), 'listContents');
-        if (list) add(list, item.x, item.y);
-      });
-      add(node, left, y);
+      collect(items, band, node, left, y);
       y += band.h;
       return band;
     });
     layout = { left, width, height: Math.max(y + num(get(r, 'bottomMargin'), 30), 80), bands, items };
+  }
+
+  const css = (v) => ({ Dashed: 'dashed', Dotted: 'dotted', Double: 'double' })[v] || 'solid';
+  function borders(el, s, fore) {
+    for (const side of ['top', 'left', 'bottom', 'right']) {
+      const p = s.sides[side];
+      const Side = side[0].toUpperCase() + side.slice(1);
+      if (num(p.lineWidth)) el.style[`border${Side}`] = `${Math.max(num(p.lineWidth) * App.zoom, 1)}px ${css(p.lineStyle)} ${color(p.lineColor, fore)}`;
+    }
+  }
+
+  function paintCell(b, index) {
+    const z = App.zoom;
+    const el = h('div', { class: `band cell ${b.missing ? 'missing' : ''}`, 'data-band': b.node.path, 'data-index': index });
+    el.title = b.missing ? `${b.label}: célula não definida. Dê duplo clique para criar.` : b.label;
+    Object.assign(el.style, { left: `${b.x * z}px`, top: `${b.y * z}px`, width: `${b.w * z}px`, height: `${b.h * z}px` });
+    if (b.missing) return el;
+    const s = S.resolveStyle(App.draft.report, b.node);
+    if (s.mode === 'Opaque') el.style.backgroundColor = color(s.backcolor, '#fff');
+    borders(el, s, color(s.forecolor, '#000'));
+    return el;
+  }
+
+  function preview(node) {
+    const { bands, items } = crosstabLayout(node, 0, 0);
+    const parts = bands.filter((b) => b.kind !== 'empty').map(paintCell).concat(items.filter((i) => i.band.kind !== 'empty').map(paint));
+    // só ilustração: sem os atributos que o mouse usa para achar elementos e bandas
+    parts.forEach((el) => { el.className = el.className.replace(/^(element|band) /, 'part '); el.removeAttribute('data-path'); el.removeAttribute('data-band'); });
+    return h('div', { class: 'preview' }, ...parts);
   }
 
   function paint(item) {
@@ -44,7 +95,6 @@
     if (s.mode === 'Opaque' || (shape && !s.mode)) el.style.backgroundColor = color(s.backcolor, '#fff');
 
     const penWidth = num(s.pen.lineWidth, 1);
-    const css = (v) => ({ Dashed: 'dashed', Dotted: 'dotted', Double: 'double' })[v] || 'solid';
     if (node.name === 'line') {
       const c = color(s.pen.lineColor, fore);
       const w = `${Math.max(penWidth * z, 1)}px ${css(s.pen.lineStyle)} ${c}`;
@@ -63,10 +113,9 @@
       if (node.name === 'ellipse') el.style.borderRadius = '50%';
       else if (s.radius) el.style.borderRadius = `${num(s.radius) * z}px`;
     } else {
+      borders(el, s, fore);
       for (const side of ['top', 'left', 'bottom', 'right']) {
-        const p = s.sides[side];
         const Side = side[0].toUpperCase() + side.slice(1);
-        if (num(p.lineWidth)) el.style[`border${Side}`] = `${Math.max(num(p.lineWidth) * z, 1)}px ${css(p.lineStyle)} ${color(p.lineColor, fore)}`;
         el.style[`padding${Side}`] = `${num(s.box[`${side}Padding`], num(s.box.padding)) * z}px`;
       }
       const text = node.name === 'staticText' ? content(kid(node, 'text')) : node.name === 'textField' ? content(kid(node, 'textFieldExpression')) : null;
@@ -87,12 +136,39 @@
           Object.assign(span.style, { position: 'absolute', left: '50%', top: '50%', width: `${(side ? item.h : item.w) * z}px`, transform: `translate(-50%,-50%) rotate(${turn}deg)` });
         }
         el.append(span);
+      } else if (node.name === 'crosstab') {
+        el.title += '. Duplo clique para editar as células';
+        el.append(preview(node));
       } else if (node.name !== 'frame' && node.name !== 'break') {
         const inner = node.name === 'componentElement' ? node.kids.find((k) => k.name !== 'reportElement')?.name : node.name;
         if (inner !== 'list') el.append(h('span', { class: 'placeholder' }, inner === 'image' ? `▧ ${content(kid(node, 'imageExpression'))}` : inner));
       }
     }
     return el;
+  }
+
+  // divisória arrastável no fim de cada coluna ou linha
+  function trackBar(t) {
+    const z = App.zoom;
+    const { width, height } = layout.grid;
+    const what = t.kind === 'cell' ? (t.name ? `total de ${t.name}` : 'detalhe') : t.name;
+    const bar = h('div', { class: `divider track ${t.axis}`, 'data-track': t.index, title: `${t.axis === 'x' ? 'Largura' : 'Altura'} (${what}): ${t.size}` });
+    const edge = `${(20 + t.at + t.size) * z - 3}px`;
+    Object.assign(bar.style, t.axis === 'x' ? { left: edge, top: `${20 * z}px`, height: `${height * z}px` } : { top: edge, left: `${20 * z}px`, width: `${width * z}px` });
+    return bar;
+  }
+
+  function sizing(e, t) {
+    const bar = e.target;
+    const side = t.axis === 'x' ? 'left' : 'top';
+    track(e, (dx, dy) => {
+      const size = Math.max(1, Math.round(t.size + (t.axis === 'x' ? dx : dy)));
+      bar.style[side] = `${(20 + t.at + size) * App.zoom - 3}px`;
+      App.status(`${t.axis === 'x' ? 'Largura' : 'Altura'}: ${size}`);
+      return size;
+    }, (active, size) => {
+      if (active) { App.trackSize(t, size); render(); }
+    });
   }
 
   function render() {
@@ -105,18 +181,26 @@
     paper.style.height = `${layout.height * z}px`;
     paper.classList.toggle('grid', App.grid);
     paper.style.backgroundSize = `${10 * z}px ${10 * z}px`;
-    for (const b of layout.bands) {
+    if (App.ct) paper.append(...layout.bands.map(paintCell));
+    else for (const b of layout.bands) {
       const el = h('div', { class: 'band', 'data-band': b.node.path }, h('span', {}, b.label));
       Object.assign(el.style, { left: `${b.x * z}px`, top: `${b.y * z}px`, width: `${b.w * z}px`, height: `${b.h * z}px` });
       paper.append(el);
     }
     layout.items.forEach((i) => paper.append(paint(i)));
-    for (const x of [layout.left, layout.width - num(get(App.draft.report, 'rightMargin'), 20)]) {
+    if (App.ct) {
+      const empty = layout.bands.find((b) => b.kind === 'empty');
+      const note = h('span', { class: 'note' }, 'Quando não houver dados:');
+      note.style.left = `${empty.x * z}px`;
+      note.style.top = `${empty.y * z - 16}px`;
+      paper.append(note);
+      paper.append(...layout.grid.tracks.map(trackBar));
+    } else for (const x of [layout.left, layout.width - num(get(App.draft.report, 'rightMargin'), 20)]) {
       const line = h('i', { class: 'margin' });
       line.style.left = `${x * z}px`;
       paper.append(line);
     }
-    for (const b of layout.bands) {
+    if (!App.ct) for (const b of layout.bands) {
       const bar = h('div', { class: 'divider', 'data-resize-band': b.node.path, title: `${b.label}: arraste para mudar a altura` });
       bar.style.top = `${(b.y + b.h) * z - 3}px`;
       paper.append(bar);
@@ -174,7 +258,7 @@
     const r = App.ui.paper.getBoundingClientRect();
     return { x: (e.clientX - r.left) / App.zoom, y: (e.clientY - r.top) / App.zoom };
   };
-  const bandAt = (y) => layout.bands.find((b) => y >= b.y && y < b.y + b.h);
+  const bandAt = (y, x) => layout.bands.find((b) => y >= b.y && y < b.y + b.h && (!App.ct || (x >= b.x && x < b.x + b.w)));
   const selected = () => layout.items.filter((i) => App.selection.includes(i.node.path));
   const within = (path, root) => path.startsWith(`${root}.`);
 
@@ -289,7 +373,7 @@
   function marquee(e) {
     const keep = e.ctrlKey || e.shiftKey ? App.selection.slice() : [];
     const start = point(e);
-    const band = bandAt(start.y);
+    const band = bandAt(start.y, start.x);
     const box = h('i', { class: 'marquee' });
     track(e, (dx, dy, p) => {
       const r = { x: Math.min(start.x, p.x), y: Math.min(start.y, p.y), w: Math.abs(dx), h: Math.abs(dy) };
@@ -298,7 +382,7 @@
       return r;
     }, (active, r) => {
       box.remove();
-      if (!active) return App.select(band ? [band.node.path] : [App.draft.report.path]);
+      if (!active) return App.select(band && !band.missing ? [band.node.path] : [App.home()]);
       const hit = layout.items.filter((i) => i.x >= r.x && i.y >= r.y && i.x + i.w <= r.x + r.w && i.y + i.h <= r.y + r.h).map((i) => i.node.path);
       App.select([...new Set(keep.concat(hit))]);
     });
@@ -313,6 +397,7 @@
     e.preventDefault();
     scroll.focus({ preventScroll: true });
     if (e.target.dataset.handle) return resizing(e, e.target.dataset.handle);
+    if (e.target.dataset.track) return sizing(e, layout.grid.tracks[e.target.dataset.track]);
     if (e.target.dataset.resizeBand) return dividing(e, layout.bands.find((b) => b.node.path === e.target.dataset.resizeBand));
     const path = e.target.closest('.element')?.dataset.path;
     if (!path) return marquee(e);
@@ -328,8 +413,8 @@
   function drop(e) {
     e.preventDefault();
     const p = point(e);
-    const band = bandAt(p.y);
-    if (!band) return App.status('Solte o item dentro de uma banda.');
+    const band = bandAt(p.y, p.x);
+    if (!band) return App.status(`Solte o item dentro de uma ${App.ct ? 'célula' : 'banda'}.`);
     let data;
     try { data = JSON.parse(e.dataTransfer.getData('text/plain')); } catch { return; }
     const host = layout.items.filter((i) => i.node.name === 'frame' && p.x >= i.x && p.x <= i.x + i.w && p.y >= i.y && p.y <= i.y + i.h).pop();

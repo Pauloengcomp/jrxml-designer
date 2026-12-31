@@ -25,6 +25,29 @@ function h(tag, props, ...children) {
   const int = (v) => Math.round(Canvas.num(v));
   const persist = () => vscode.setState({ zoom: App.zoomed ? App.zoom : undefined, grid: App.grid, snap: App.snap, layout: App.layout });
 
+  // crosstab aberto no editor de células, guardado pela ordem no relatório (os caminhos mudam a cada edição)
+  let openIndex = null;
+  Object.defineProperty(App, 'ct', { get: () => (openIndex === null ? undefined : C.list(App.draft.report)[openIndex]) });
+  App.home = () => (App.ct || App.draft.report).path;
+
+  function setCrosstab(index, selection) {
+    openIndex = index;
+    App.selection = selection;
+    App.ui.crumb.hidden = index === null;
+    Panels.palette();
+    refresh();
+    App.ui.scroll.scrollTo(0, 0);
+  }
+  App.openCrosstab = (path) => {
+    const index = C.list(App.draft.report).findIndex((n) => n.path === path);
+    if (index < 0) return;
+    setCrosstab(index, [path]);
+    const used = C.geometry(App.ct).width;
+    const width = int(get(kid(App.ct, 'reportElement'), 'width'));
+    App.status(used > width ? `Atenção: as células somam ${used} de largura e o crosstab tem ${width}.` : 'Editando o crosstab. Esc volta ao relatório.');
+  };
+  App.closeCrosstab = () => App.ct && setCrosstab(null, [App.ct.path]);
+
   App.status = (text) => { App.ui.status.textContent = text; };
 
   function refresh() {
@@ -51,7 +74,13 @@ function h(tag, props, ...children) {
     const before = App.draft.text;
     const next = new J.Draft(before);
     let picked;
-    try { picked = change(next); } catch (e) { App.status(`Não foi possível alterar: ${e.message}`); return; }
+    const single = () => C.list(App.draft.report).length === 1 && C.list(next.report).length === 1;
+    const watched = App.ct ? openIndex : single() ? 0 : null;
+    const grid = watched === null ? null : C.geometry(C.list(App.draft.report)[watched]);
+    try {
+      picked = change(next);
+      if (grid && next.text !== before && C.list(next.report)[watched]) C.refit(next, C.list(next.report)[watched].path, grid);
+    } catch (e) { App.status(`Não foi possível alterar: ${e.message}`); return; }
     if (next.text === before) return;
     App.draft = next;
     if (Array.isArray(picked)) App.selection = picked;
@@ -60,14 +89,16 @@ function h(tag, props, ...children) {
     refresh();
   }
 
+  // na rota, '@re' é o reportElement e '#n' é o filho de índice n (ex.: um subreportParameter)
   App.resolve = (node, route) => (route ? route.split('/') : []).reduce(
-    (n, part) => n && (part === '@re' ? S.reportElement(n) : kid(n, part)), node);
+    (n, part) => n && (part === '@re' ? S.reportElement(n) : part[0] === '#' ? n.kids[+part.slice(1)] : kid(n, part)), node);
 
   function ensureRoute(draft, path, route) {
     let at = path;
     for (const part of route ? route.split('/') : []) {
       const node = draft.at(at);
-      at = part === '@re' ? S.reportElement(node).path : draft.ensure(at, part, S.ORDER[node.name]?.concat(part) || [part]);
+      if (part[0] === '#') at = node.kids[+part.slice(1)].path;
+      else at = part === '@re' ? S.reportElement(node).path : draft.ensure(at, part, S.ORDER[node.name]?.concat(part) || [part]);
     }
     return at;
   }
@@ -76,6 +107,33 @@ function h(tag, props, ...children) {
   const descending = (paths) => paths.slice().sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
 
   App.setProperty = (paths, p, value) => {
+    const first = App.draft.at(paths[0]);
+    if (p.attr === 'totalPosition') return commit((d) => {
+      for (const path of paths) {
+        const g = d.at(path);
+        C.setTotal(d, g.parent.path, C.axisOf(g), get(g, 'name'), value);
+      }
+    });
+    if (p.attr === 'subDataset') return commit((d) => {
+      const run = App.resolve(d.at(paths[0]), p.route);
+      if (!value) return void (run && d.remove(run.path));
+      const at = ensureRoute(d, paths[0], p.route);
+      d.attr(at, 'subDataset', value);
+      if (!kid(d.at(at), 'connectionExpression') && !kid(d.at(at), 'dataSourceExpression')) {
+        d.body(d.ensure(at, 'connectionExpression', S.ORDER.datasetRun), '$P{REPORT_CONNECTION}');
+      }
+    });
+    if (p.attr === 'class' && ['rowGroup', 'columnGroup', 'measure'].includes(first.name) && value) return commit((d) => {
+      d.attr(ensureRoute(d, paths[0], p.route), 'class', value);
+      // os campos que mostram esta variável precisam ter a mesma classe
+      const names = first.name === 'measure' ? C.variables(first.parent).filter((v) => v.name === get(first, 'name') || v.name.startsWith(`${get(first, 'name')}_`) && v.total).map((v) => v.name) : [get(first, 'name')];
+      const fix = [];
+      if (S.TEXT_CLASSES.includes(value)) walk(d.at(first.parent.path), (n) => {
+        const shown = n.name === 'textFieldExpression' && content(n).trim().match(/^\$V\{([^}]+)\}$/);
+        if (shown && names.includes(shown[1])) fix.push(n.path);
+      });
+      fix.forEach((path) => d.attr(path, 'class', value));
+    });
     if (p.attr === 'name' && paths.length === 1) {
       const node = App.draft.at(paths[0]);
       if (node.name !== 'jasperReport') return rename(node, value);
@@ -99,10 +157,17 @@ function h(tag, props, ...children) {
     const old = get(node, 'name');
     const { path, name: kind } = node;
     if (!name || name === old) return Panels.properties();
-    if (all(node.parent, kind).some((n) => get(n, 'name') === name)) {
+    const inCrosstab = ['rowGroup', 'columnGroup', 'measure', 'crosstabParameter'].includes(kind);
+    const peers = inCrosstab && kind !== 'crosstabParameter' ? C.taken(node.parent) : all(node.parent, kind).map((n) => get(n, 'name'));
+    if (/[{}"<>]/.test(name) && inCrosstab) {
+      Panels.properties();
+      return App.status('O nome não pode ter { } " < >.');
+    }
+    if (peers.includes(name)) {
       Panels.properties();
       return App.status(`Já existe ${kind} com o nome ${name}.`);
     }
+    if (inCrosstab) return commit((d) => C.rename(d, path, name));
     commit((d) => {
       d.attr(path, 'name', name);
       const letter = { field: 'F', parameter: 'P', variable: 'V' }[kind];
@@ -113,11 +178,11 @@ function h(tag, props, ...children) {
         if (n.name === 'subDataset' && kind !== 'style') return;
         const text = content(n);
         let next = text;
-        if (letter) {
+        if (letter && !C.foreign(n)) {
           next = text.split(`$${letter}{${old}}`).join(`$${letter}{${name}}`);
           if (kind === 'parameter') next = next.split(`$P!{${old}}`).join(`$P!{${name}}`);
         }
-        if (kind === 'group') next = text.split(`$V{${old}_COUNT}`).join(`$V{${name}_COUNT}`);
+        if (kind === 'group' && !C.foreign(n)) next = text.split(`$V{${old}_COUNT}`).join(`$V{${name}_COUNT}`);
         if (next !== text) bodies.push([n.path, next]);
         for (const [key, a] of Object.entries(n.attrs)) {
           const styleRef = kind === 'style' && key === 'style';
@@ -134,16 +199,17 @@ function h(tag, props, ...children) {
 
   App.editBody = (path, p) => {
     const node = App.resolve(App.draft.at(path), p.route);
-    const plain = ['Text', 'Query', 'Description'].includes(p.label);
+    const plain = !p.expression && ['Text', 'Query', 'Description'].includes(p.label);
     const opened = App.draft.text;
     Panels.dialog({
-      title: p.label, value: content(node), multiline: true, expression: !plain || p.label === 'Query',
+      scope: C.scope(App.draft.report, App.draft.at(path), p.route?.split('/').pop()),
+      title: p.title || p.label, value: content(node), multiline: true, expression: !plain || p.label === 'Query',
       onSave: (value) => {
         if (App.draft.text !== opened) return App.status('O relatório mudou enquanto o diálogo estava aberto. Edite novamente.');
         if (value.replace(/\r/g, '') === content(node).replace(/\r/g, '')) return;
         commit((d) => {
           const target = App.resolve(d.at(path), p.route);
-          if (!value.trim() && target && /printWhen|defaultValue|initialValue|Description/.test(target.name)) d.remove(target.path);
+          if (!value.trim() && target && /printWhen|defaultValue|initialValue|Description|orderBy|comparator|incrementWhen/.test(target.name)) d.remove(target.path);
           else d.body(ensureRoute(d, path, p.route), value);
         });
       }
@@ -152,19 +218,151 @@ function h(tag, props, ...children) {
 
   App.edit = (path) => {
     const node = App.draft.at(path);
+    if (node?.name === 'crosstab') return App.ct ? undefined : App.openCrosstab(path);
     const target = {
       staticText: ['Text', 'text'], textField: ['Text Field Expression', 'textFieldExpression'],
-      image: ['Image Expression', 'imageExpression'], subreport: ['Subreport Expression', 'subreportExpression']
+      image: ['Image Expression', 'imageExpression'], subreport: ['Subreport Expression', 'subreportExpression'],
+      rowGroup: ['Bucket Expression', 'bucket/bucketExpression'], columnGroup: ['Bucket Expression', 'bucket/bucketExpression'],
+      measure: ['Measure Expression', 'measureExpression'], crosstabParameter: ['Value Expression', 'parameterValueExpression']
     }[node?.name];
     if (target) App.editBody(path, { label: target[0], route: target[1] });
   };
+
+  App.subreportParam = (path, index) => {
+    const param = App.draft.at(path)?.kids[index];
+    const name = get(param, 'name');
+    return { label: name, title: `Parâmetro ${name}`, route: `#${index}/subreportParameterExpression`, expression: true };
+  };
+
+  App.editSubreportParam = (path, index) => App.editBody(path, App.subreportParam(path, index));
+
+  App.addSubreportParam = (path) => Panels.dialog({
+    title: 'Novo parâmetro do subreport: nome',
+    onSave: (raw) => {
+      const name = raw.trim();
+      if (!name) return;
+      if (/[{}"<>]/.test(name)) return App.status('O nome não pode ter { } " < >.');
+      const sub = App.draft.at(path);
+      if (all(sub, 'subreportParameter').some((n) => get(n, 'name') === name)) return App.status(`O subreport já tem o parâmetro ${name}.`);
+      let added;
+      commit((d) => {
+        const node = d.at(path);
+        added = d.insert(path, `<subreportParameter name="${J.attrText(name)}">\n\t<subreportParameterExpression><![CDATA[]]></subreportParameterExpression>\n</subreportParameter>`,
+          position(node, 'subreportParameter', S.ORDER.subreport));
+        return [path];
+      });
+      if (added) App.editSubreportParam(path, +added.split('.').pop());
+    }
+  });
+
+  App.removeSubreportParam = (path, index) => commit((d) => {
+    d.remove(`${path}.${index}`);
+    return [path];
+  });
 
   App.query = () => {
     const root = App.draft.report.path;
     App.editBody(root, { label: 'Query', route: 'queryString' });
   };
 
-  const grow = (d, band, bottom) => {
+  // campos do conjunto de dados, como opções de formulário
+  function fieldOptions(data) {
+    return all(data, 'field').map((f) => ({ name: get(f, 'name'), cls: get(f, 'class', 'java.lang.String') }));
+  }
+  const pick = (fields, name) => fields.find((f) => f.name === name);
+  const names = (fields) => fields.map((f) => f.name);
+  const badName = (name) => /[{}"<>]/.test(name);
+
+  App.addGroup = (axis) => {
+    const fields = fieldOptions(C.dataset(App.draft.report, App.ct));
+    if (!fields.length) return App.status('O conjunto de dados do crosstab não tem fields.');
+    Panels.form({
+      title: axis === 'y' ? 'Novo grupo de linha' : 'Novo grupo de coluna',
+      fields: [{ key: 'field', label: 'Campo', options: names(fields) }, { key: 'name', label: 'Nome (opcional)' }, { key: 'total', label: 'Com total', type: 'checkbox', value: true }],
+      onSave: (v) => {
+        if (badName(v.name)) return App.status('O nome não pode ter { } " < >.');
+        const field = pick(fields, v.field);
+        commit((d) => [C.addGroup(d, App.ct.path, axis, { name: C.unique(App.ct, v.name.trim() || field.name), expr: `$F{${field.name}}`, cls: field.cls, total: v.total })]);
+      }
+    });
+  };
+
+  App.addMeasure = () => {
+    const fields = fieldOptions(C.dataset(App.draft.report, App.ct));
+    if (!fields.length) return App.status('O conjunto de dados do crosstab não tem fields.');
+    Panels.form({
+      title: 'Nova medida',
+      fields: [{ key: 'field', label: 'Campo', options: names(fields) }, { key: 'calculation', label: 'Cálculo', options: C.CALC, value: 'Count' }, { key: 'name', label: 'Nome (opcional)' }],
+      onSave: (v) => {
+        if (badName(v.name)) return App.status('O nome não pode ter { } " < >.');
+        const field = pick(fields, v.field);
+        const before = App.draft.text;
+        commit((d) => [C.addMeasure(d, App.ct.path, { name: C.unique(App.ct, v.name.trim() || `${field.name}Measure`), expr: `$F{${field.name}}`, cls: field.cls, calculation: v.calculation })]);
+        if (App.draft.text !== before) App.status('Medida criada. Arraste-a do inspector para as células.');
+      }
+    });
+  };
+
+  App.addCrosstabParam = () => Panels.dialog({
+    title: 'Novo parâmetro do crosstab: nome',
+    onSave: (raw) => {
+      const name = raw.trim();
+      if (!name) return;
+      if (badName(name)) return App.status('O nome não pode ter { } " < >.');
+      if (all(App.ct, 'crosstabParameter').some((n) => get(n, 'name') === name)) return App.status(`O crosstab já tem o parâmetro ${name}.`);
+      commit((d) => [d.insert(App.ct.path, `<crosstabParameter name="${J.attrText(name)}">\n\t<parameterValueExpression><![CDATA[""]]></parameterValueExpression>\n</crosstabParameter>`,
+        position(d.at(App.ct.path), 'crosstabParameter', S.ORDER.crosstab))]);
+    }
+  });
+
+  App.moveGroup = (path, step) => commit((d) => [C.moveGroup(d, path, step)]);
+  App.createCell = (key) => commit((d) => [C.ensureCell(d, App.ct.path, key)]);
+
+  App.trackSize = (track, wanted) => {
+    const min = C.minTrack(App.ct, track);
+    const size = Math.max(min, wanted);
+    if (wanted < min) App.status(`Tamanho mínimo: ${min}, por causa dos elementos.`);
+    commit((d) => C.setTrack(d, App.ct.path, track, size));
+  };
+
+  function newCrosstab(data, host, p) {
+    const report = App.draft.report;
+    const main = '(consulta principal)';
+    const sets = all(report, 'subDataset').map((s) => get(s, 'name'));
+    const ask = (subDataset) => {
+      const fields = fieldOptions(subDataset ? all(report, 'subDataset').find((s) => get(s, 'name') === subDataset) : report);
+      if (!fields.length) return App.status('Crie os fields antes de inserir um crosstab.');
+      const numeric = fields.find((f) => C.NUMERIC.includes(f.cls));
+      const options = names(fields);
+      const opened = App.draft.text;
+      Panels.form({
+        title: 'Novo crosstab',
+        fields: [{ key: 'row', label: 'Linhas', options }, { key: 'column', label: 'Colunas', options, value: options[1] },
+          { key: 'measure', label: 'Medida', options, value: (numeric || fields[0]).name }, { key: 'calculation', label: 'Cálculo', options: C.CALC, value: numeric ? 'Sum' : 'Count' },
+          { key: 'total', label: 'Com totais', type: 'checkbox', value: true }],
+        onSave: (v) => {
+          if (App.draft.text !== opened) return App.status('O relatório mudou enquanto o diálogo estava aberto. Tente novamente.');
+          let path;
+          commit((d) => {
+            const y = Math.max(0, Math.round(p.y - host.y));
+            const made = C.build(d, host.node.path, { x: 0, y, w: host.w }, {
+              subDataset, row: pick(fields, v.row), column: pick(fields, v.column), measure: pick(fields, v.measure), calculation: v.calculation, total: v.total });
+            if (host.node.name === 'band') grow(d, host.band, y + made.height);
+            path = made.path;
+            return [path];
+          });
+          if (path && App.draft.at(path)?.name === 'crosstab' && App.draft.text !== opened) App.openCrosstab(path);
+        }
+      });
+    };
+    if (!sets.length) return ask();
+    Panels.form({ title: 'Novo crosstab: conjunto de dados', fields: [{ key: 'set', label: 'Dados', options: [main, ...sets] }], onSave: (v) => ask(v.set === main ? undefined : v.set) });
+  }
+
+  // uma banda cresce para caber o elemento; na célula do crosstab é o elemento que se ajusta
+  const isHost = (node) => node.name === 'band' || node.name === 'cellContents';
+  const grow = (d, band, bottom, path, trim) => {
+    if (band?.key !== undefined) return void (path && C.clamp(d, path, band, trim));
     if (band && bottom > int(get(d.at(band.node.path), 'height', 0))) d.attr(band.node.path, 'height', bottom);
   };
 
@@ -175,15 +373,19 @@ function h(tag, props, ...children) {
       for (const i of items) {
         const x = i.x + dx;
         const y = i.y + dy;
-        const direct = i.parent.name === 'band';
-        const to = direct ? Canvas.bandAt(y + Math.min(i.h / 2, 5)) || i.band : i.band;
+        const direct = isHost(i.parent);
+        let to = direct ? Canvas.bandAt(y + Math.min(i.h / 2, 5), x + Math.min(i.w / 2, 5)) || i.band : i.band;
+        if (to.missing) {
+          App.status('Esta célula ainda não existe. Dê duplo clique nela para criar.');
+          to = i.band;
+        }
         const re = S.reportElement(d.at(i.node.path)).path;
         const changed = direct && to !== i.band;
         const left = Math.max(0, x - (changed ? to.x : i.ox));
         const top = Math.max(0, y - (changed ? to.y : i.oy));
         d.attr(re, 'x', left);
         d.attr(re, 'y', top);
-        if (direct) grow(d, to, top + i.h);
+        if (direct) grow(d, to, top + i.h, i.node.path);
         if (changed) transfers.push({ from: i.node.path, to: to.node.path });
       }
       if (!transfers.length) return items.map((i) => i.node.path);
@@ -213,7 +415,7 @@ function h(tag, props, ...children) {
     const x = Math.max(0, r.x - item.ox);
     const y = Math.max(0, r.y - item.oy);
     for (const [key, value] of Object.entries({ x, y, width: r.w, height: r.h })) d.attr(re, key, value);
-    if (item.parent.name === 'band') grow(d, item.band, y + r.h);
+    if (isHost(item.parent)) grow(d, item.band, y + r.h, item.node.path, true);
   });
 
   App.bandHeight = (band, height) => {
@@ -225,15 +427,21 @@ function h(tag, props, ...children) {
     });
   };
 
+  const BANNED = ['subreport', 'break', 'crosstab', 'page', 'total'];
+  App.allowed = (type) => !App.ct || !BANNED.includes(type);
+
   App.add = (data, host, p) => {
     const size = S.PALETTE.find((t) => t[0] === data.type);
     if (!size) return;
+    if (App.ct && (BANNED.includes(data.type) || /\$F\{/.test(data.expr || ''))) return App.status('Células de crosstab aceitam só textos, imagens, formas e as variáveis do próprio crosstab.');
+    if (data.type === 'crosstab') return newCrosstab(data, host, p);
     const w = Math.min(size[3], host.w);
     const x = Math.max(0, Math.min(Math.round(p.x - host.x), host.w - w));
     const y = Math.max(0, Math.round(p.y - host.y));
     commit((d) => {
-      const path = d.insert(host.node.path, S.create(data.type, { x, y, w, h: size[4] }, data));
-      if (host.node.name === 'band') grow(d, host.band, y + size[4]);
+      const into = host.missing ? C.ensureCell(d, App.ct.path, host.key) : host.node.path;
+      const path = d.insert(into, S.create(data.type, { x, y, w, h: size[4] }, data));
+      if (isHost(host.node)) grow(d, host.band, y + size[4], path);
       // como no iReport: campo solto no detail ganha título no columnHeader
       if (data.label && host.node.parent?.name === 'detail') {
         const header = kid(kid(d.report, 'columnHeader'), 'band');
@@ -248,7 +456,7 @@ function h(tag, props, ...children) {
   App.addToBand = (data) => {
     const b = Canvas.layout.bands.find((band) => App.selection.includes(band.node.path));
     if (b) App.add(data, { ...b, band: b }, { x: b.x, y: b.y });
-    else App.status('Selecione uma banda antes, ou arraste o item para ela.');
+    else App.status(`Selecione uma ${App.ct ? 'célula' : 'banda'} antes, ou arraste o item para ela.`);
   };
 
   App.addBand = (ownerPath, name) => commit((d) => {
@@ -286,6 +494,20 @@ function h(tag, props, ...children) {
   }
 
   function remove() {
+    if (App.ct) {
+      const picked = App.selection.map((p) => App.draft.at(p));
+      const parts = picked.filter((n) => ['rowGroup', 'columnGroup', 'measure', 'crosstabParameter', 'cellContents'].includes(n?.name));
+      if (parts.length) {
+        if (picked.length > 1) return App.status('Exclua um item do crosstab por vez.');
+        return commit((d) => {
+          const n = d.at(parts[0].path);
+          if (n.name === 'cellContents') C.removeCell(d, n);
+          else C.remove(d, n.path);
+          return [App.ct.path];
+        });
+      }
+      if (picked.includes(App.ct)) return App.status('Volte ao relatório para excluir o crosstab inteiro.');
+    }
     const removable = ['band', 'field', 'parameter', 'variable', 'group', 'style', 'queryString'];
     const nodes = App.selection.map((p) => App.draft.at(p))
       .filter((n) => n && (removable.includes(n.name) || S.reportElement(n)))
@@ -325,7 +547,8 @@ function h(tag, props, ...children) {
     const first = chosen()[0];
     const band = Canvas.layout.bands.find((b) => App.selection.includes(b.node.path));
     const parent = first?.parent || band?.node;
-    if (!parent) return App.status('Selecione a banda onde quer colar.');
+    if (!parent) return App.status(`Selecione a ${App.ct ? 'célula' : 'banda'} onde quer colar.`);
+    if (App.ct && items.some(({ xml }) => C.FORBIDDEN.test(xml))) return App.status('Células de crosstab não aceitam subreport, gráfico, quebra nem outro crosstab.');
     commit((d) => items.map(({ xml }) => {
       const path = d.insert(parent.path, xml);
       const re = S.reportElement(d.at(path));
@@ -336,15 +559,16 @@ function h(tag, props, ...children) {
         d.attr(at, 'x', int(get(re, 'x', 0)) + 5);
         d.attr(at, 'y', y);
       }
-      if (parent.name === 'band') grow(d, band || first.band, bottom);
+      if (isHost(parent)) grow(d, band || first.band, bottom, path);
       return path;
     }));
+    if (App.ct && items.some(({ xml }) => /\$F\{/.test(xml))) App.status('Atenção: $F{} não funciona em células de crosstab. Troque por uma variável do crosstab.');
   }
 
   function arrange(kind) {
     const list = chosen();
     if (!list.length) return;
-    const ref = list.length > 1 ? list[0] : list[0].parent.name === 'band' ? list[0].band : null;
+    const ref = list.length > 1 ? list[0] : isHost(list[0].parent) ? list[0].band : null;
     if (!ref) return;
     let targets = list.length > 1 ? list.slice(1) : list;
     const next = new Map();
@@ -372,7 +596,7 @@ function h(tag, props, ...children) {
         if ('y' in v) d.attr(re, 'y', Math.max(0, v.y - i.oy));
         if ('w' in v) d.attr(re, 'width', v.w);
         if ('h' in v) d.attr(re, 'height', v.h);
-        if (i.parent.name === 'band') grow(d, i.band, Math.max(0, (v.y ?? i.y) - i.oy) + (v.h ?? i.h));
+        if (isHost(i.parent)) grow(d, i.band, Math.max(0, (v.y ?? i.y) - i.oy) + (v.h ?? i.h), i.node.path);
       }
     });
   }
@@ -401,7 +625,7 @@ function h(tag, props, ...children) {
         const height = Math.max(1, i.h + (resize ? dy : 0));
         if (dx) d.attr(re, resize ? 'width' : 'x', resize ? Math.max(1, i.w + dx) : x);
         if (dy) d.attr(re, resize ? 'height' : 'y', resize ? height : y);
-        if (i.parent.name === 'band') grow(d, i.band, y + height);
+        if (isHost(i.parent)) grow(d, i.band, y + height, i.node.path, resize);
       }
     });
   }
@@ -433,7 +657,7 @@ function h(tag, props, ...children) {
     if (mod && actions[key]) actions[key]();
     else if (key === 'delete') remove();
     else if (key === 'f2' && App.selection.length === 1) App.edit(App.selection[0]);
-    else if (key === 'escape') App.select([App.draft.report.path]);
+    else if (key === 'escape') { if (App.ct && App.selection[0] === App.ct.path) App.closeCrosstab(); else App.select([App.home()]); }
     else if (arrows[key] && chosen().length) {
       const step = mod ? 10 : 1;
       nudge(arrows[key][0] * step, arrows[key][1] * step, e.shiftKey);
@@ -460,7 +684,11 @@ function h(tag, props, ...children) {
     const align = [['⇤', 'Alinhar à esquerda', 'left'], ['↔', 'Centralizar na horizontal', 'center'], ['⇥', 'Alinhar à direita', 'right'],
       ['⤒', 'Alinhar no topo', 'top'], ['↕', 'Centralizar na vertical', 'middle'], ['⤓', 'Alinhar embaixo', 'bottom'],
       ['=L', 'Mesma largura', 'width'], ['=A', 'Mesma altura', 'height'], ['⋯', 'Distribuir na horizontal', 'dh'], ['⋮', 'Distribuir na vertical', 'dv']];
-    const bar = h('nav', { class: 'toolbar' },
+    ui.crumb = h('span', { class: 'crumb', hidden: '' },
+      button('← Voltar ao relatório', 'Fechar o editor de crosstab (Esc)', () => App.closeCrosstab()),
+      button('+ Linha', 'Novo grupo de linha', () => App.ct && App.addGroup('y')), button('+ Coluna', 'Novo grupo de coluna', () => App.ct && App.addGroup('x')),
+      button('+ Medida', 'Nova medida', () => App.ct && App.addMeasure()), sep());
+    const bar = h('nav', { class: 'toolbar' }, ui.crumb,
       button('↶', 'Desfazer (Ctrl+Z)', () => vscode.postMessage({ type: 'undo' })),
       button('↷', 'Refazer (Ctrl+Y)', () => vscode.postMessage({ type: 'redo' })), sep(),
       button('−', 'Menos zoom', () => zoom(App.zoom / 1.2)), ui.zoom, button('+', 'Mais zoom', () => zoom(App.zoom * 1.2)),
@@ -500,7 +728,9 @@ function h(tag, props, ...children) {
     ui.scroll.addEventListener('dblclick', (e) => {
       // o primeiro clique redesenha as alças por cima do elemento
       const path = e.target.closest('.element')?.dataset.path || document.elementsFromPoint(e.clientX, e.clientY).find((el) => el.classList.contains('element'))?.dataset.path;
-      if (path) App.edit(path);
+      if (path) return App.edit(path);
+      const band = Canvas.layout.bands[e.target.closest('.band')?.dataset.index];
+      if (band?.missing) App.createCell(band.key);
     });
     ui.scroll.addEventListener('dragover', (e) => e.preventDefault());
     ui.scroll.addEventListener('drop', Canvas.drop);
@@ -521,6 +751,12 @@ function h(tag, props, ...children) {
         throw Error('O formato do JasperReports 7 não é suportado; use JRXML até a versão 6');
       }
       const first = !App.draft;
+      // se a lista de crosstabs mudou por fora, o que estava aberto pode ser outro
+      if (openIndex !== null && C.list(draft.report).length !== C.list(App.draft.report).length) {
+        openIndex = null;
+        App.ui.crumb.hidden = true;
+        queueMicrotask(Panels.palette);
+      }
       // um índice só continua válido se ainda apontar para o mesmo tipo de nó
       const kept = first ? [draft.report.path] : App.selection.filter((p) => draft.at(p) && draft.at(p).name === App.draft.at(p)?.name);
       App.draft = draft;

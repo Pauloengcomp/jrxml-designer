@@ -1,7 +1,7 @@
 // Report Inspector, paleta, propriedades e diálogos
 (function () {
   const { get, kid, all, content } = J;
-  const open = new Set(['fields', 'bands']);
+  const open = new Set(['fields', 'bands', 'ct-rowGroup', 'ct-columnGroup', 'ct-measure', 'ct-cells']);
   const VARS = { PAGE_NUMBER: 'Integer', COLUMN_NUMBER: 'Integer', REPORT_COUNT: 'Integer', PAGE_COUNT: 'Integer', COLUMN_COUNT: 'Integer' };
   const PARAMS = {
     REPORT_CONNECTION: 'java.sql.Connection', REPORT_LOCALE: 'java.util.Locale',
@@ -9,8 +9,15 @@
   };
   const KINDS = { parameter: ['Parameters', 'P'], field: ['Fields', 'F'], variable: ['Variables', 'V'] };
 
-  function symbols(kind) {
-    const r = App.draft.report;
+  // escopo: o relatório, um subDataset ou um crosstab, que só enxerga as próprias variáveis e parâmetros
+  function symbols(kind, scope = App.draft.report) {
+    const r = scope;
+    if (r.name === 'crosstab') {
+      if (kind === 'field') return [];
+      if (kind === 'parameter') return all(r, 'crosstabParameter').map((node) => ({ node, name: get(node, 'name'), cls: get(node, 'class', 'java.lang.String') }))
+        .concat(['REPORT_PARAMETERS_MAP', 'REPORT_LOCALE'].map((name) => ({ name, cls: PARAMS[name] })));
+      return C.variables(r).concat(['ROW_COUNT', 'COLUMN_COUNT'].map((name) => ({ name, cls: 'java.lang.Integer' })));
+    }
     const own = all(r, kind).map((node) => ({ node, name: get(node, 'name'), cls: get(node, 'class', 'java.lang.String') }));
     if (kind === 'parameter') for (const name in PARAMS) own.push({ name, cls: PARAMS[name] });
     if (kind === 'variable') {
@@ -48,15 +55,28 @@
     }));
     const element = (node, depth) => {
       const icon = S.PALETTE.find((p) => p[0] === node.name)?.[2] || '◇';
-      const text = content(kid(node, 'text') || kid(node, 'textFieldExpression') || kid(node, 'imageExpression'));
+      const text = content(kid(node, 'text') || kid(node, 'textFieldExpression') || kid(node, 'imageExpression') || kid(node, 'subreportExpression'));
       const options = { icon, label: text || node.name, edit: () => App.edit(node.path) };
       if (node.name === 'frame') folder(node.path, depth, { ...options, node }, () => S.elements(node).forEach((k) => element(k, depth + 1)));
+      else if (node.name === 'subreport') folder(node.path, depth, { ...options, node }, () => node.kids.forEach((k, i) => {
+        if (k.name !== 'subreportParameter') return;
+        const name = get(k, 'name');
+        const expr = content(kid(k, 'subreportParameterExpression'));
+        out.push(row(depth + 1, { icon: 'P', tone: 'parameter', label: `${name} = ${expr || '(vazio)'}`, hint: `${name} = ${expr}`,
+          click: () => App.select([node.path]), edit: () => App.editSubreportParam(node.path, i) }));
+      }));
       else leaf(depth, node, options);
     };
 
-    leaf(0, r, { icon: '▤', label: get(r, 'name', 'Relatório') });
-    folder('styles', 1, { icon: 'S', label: 'Styles', add: () => App.declare('style') }, () =>
+    const styles = () => folder('styles', 1, { icon: 'S', label: 'Styles', add: () => App.declare('style') }, () =>
       all(r, 'style').forEach((node) => leaf(2, node, { icon: 'S', label: get(node, 'name') })));
+    if (App.ct) {
+      crosstabTree(App.ct, { folder, leaf, element, out });
+      styles();
+      return App.ui.tree.replaceChildren(...out);
+    }
+    leaf(0, r, { icon: '▤', label: get(r, 'name', 'Relatório') });
+    styles();
 
     for (const [kind, [title, letter]] of Object.entries(KINDS)) {
       folder(`${kind}s`, 1, { icon: letter, tone: kind, label: title, add: () => App.declare(kind) }, () => {
@@ -94,13 +114,33 @@
     App.ui.tree.replaceChildren(...out);
   }
 
+  function crosstabTree(ct, { folder, leaf, element, out }) {
+    leaf(0, ct, { icon: '▦', label: 'Crosstab' });
+    const vars = symbols('variable', ct);
+    const drag = (v) => ({ type: 'textField', expr: `$V{${v.name}}`, cls: v.cls });
+    for (const [kind, title, add] of [['rowGroup', 'Grupos de linha', () => App.addGroup('y')], ['columnGroup', 'Grupos de coluna', () => App.addGroup('x')], ['measure', 'Medidas', App.addMeasure]]) {
+      folder(`ct-${kind}`, 1, { icon: kind === 'measure' ? 'Σ' : 'G', label: title, add }, () => vars.filter((v) => v.node?.name === kind).forEach((v) =>
+        leaf(2, v.node, { icon: 'V', tone: 'variable', label: v.name, hint: `${v.name}: ${v.cls}. Arraste para uma célula`, drag: drag(v), edit: () => App.edit(v.node.path) })));
+    }
+    folder('ct-totals', 1, { icon: 'V', tone: 'variable', label: 'Totais e contadores' }, () => vars.filter((v) => !v.node).forEach((v) =>
+      out.push(row(2, { icon: 'V', tone: 'variable', label: v.name, hint: `${v.name}: ${v.cls}. Arraste para uma célula`, drag: drag(v) }))));
+    folder('ct-params', 1, { icon: 'P', tone: 'parameter', label: 'Parâmetros do crosstab', add: App.addCrosstabParam }, () => all(ct, 'crosstabParameter').forEach((node) => {
+      const name = get(node, 'name');
+      leaf(2, node, { icon: 'P', tone: 'parameter', label: name, edit: () => App.edit(node.path), drag: { type: 'textField', expr: `$P{${name}}`, cls: get(node, 'class', 'java.lang.String') } });
+    }));
+    folder('ct-cells', 1, { icon: '▱', label: 'Células' }, () => Canvas.layout.bands.forEach((b) => {
+      if (b.missing) out.push(row(2, { icon: '▱', label: b.label, muted: true, hint: 'Duplo clique para criar a célula', edit: () => App.createCell(b.key) }));
+      else folder(b.node.path, 2, { node: b.node, icon: '▰', label: b.label }, () => S.elements(b.node).forEach((k) => element(k, 3)));
+    }));
+  }
+
   function highlight() {
     App.ui.tree.querySelectorAll('[data-select]').forEach((el) => el.classList.toggle('selected', App.selection.includes(el.dataset.select)));
   }
 
   function palette() {
-    App.ui.palette.replaceChildren(...S.PALETTE.map(([type, label, icon]) => h('div', {
-      class: 'tool', draggable: 'true', title: 'Arraste para uma banda, ou dê duplo clique',
+    App.ui.palette.replaceChildren(...S.PALETTE.filter(([type]) => App.allowed(type)).map(([type, label, icon]) => h('div', {
+      class: 'tool', draggable: 'true', title: `Arraste para uma ${App.ct ? 'célula' : 'banda'}, ou dê duplo clique`,
       ondblclick: () => App.addToBand({ type }),
       ondragstart: (e) => e.dataTransfer.setData('text/plain', JSON.stringify({ type }))
     }, h('span', { class: 'icon' }, icon), label)));
@@ -115,6 +155,8 @@
   const EVAL = ['Now', 'Report', 'Page', 'Column', 'Group', 'Band', 'Auto'];
   const RESET = ['None', 'Report', 'Page', 'Column', 'Group'];
   const body = (label, route = '', cls = null) => [prop(label, route, null, 'body')].concat(cls ? [prop('Expression Class', route, 'class', 'list', cls)] : []);
+
+  const action = (label, run) => ({ label, type: 'action', run });
 
   function border(prefix) {
     const route = prefix.concat('box');
@@ -148,6 +190,26 @@
       case 'group': return [['Group', [p('Name', 'name'), ...body('Group Expression', 'groupExpression'),
         ...['isStartNewPage', 'isStartNewColumn', 'isResetPageNumber', 'isReprintHeaderOnEachPage', 'keepTogether'].map((a) => p(a, a, 'bool')), p('Min height to start new page', 'minHeightToStartNewPage', 'int')]]];
       case 'queryString': return [['Query', [p('Language', 'language'), ...body('Query')]]];
+      case 'rowGroup': case 'columnGroup': {
+        const row = node.name === 'rowGroup';
+        const peers = all(node.parent, node.name);
+        const at = peers.indexOf(node);
+        const bucket = (label, name) => body(label, `bucket/${name}`);
+        return [[row ? 'Grupo de linha' : 'Grupo de coluna', [p('Name', 'name'), row ? p('Width', 'width', 'int') : p('Height', 'height', 'int'),
+          p('Total position', 'totalPosition', ['None', 'Start', 'End']), p('Header position', 'headerPosition', row ? ['Top', 'Middle', 'Bottom', 'Stretch'] : ['Left', 'Center', 'Right', 'Stretch']),
+          ...(at > 0 ? [action('Mover para fora', () => App.moveGroup(node.path, -1))] : []), ...(at < peers.length - 1 ? [action('Mover para dentro', () => App.moveGroup(node.path, 1))] : [])]],
+        ['Bucket', [...body('Bucket Expression', 'bucket/bucketExpression', S.CLASSES), prop('Order', 'bucket', 'order', ['Ascending', 'Descending']),
+          ...bucket('Order By Expression', 'orderByExpression'), ...bucket('Comparator Expression', 'comparatorExpression')]]];
+      }
+      case 'measure': return [['Medida', [p('Name', 'name'), p('Class', 'class', 'list', S.CLASSES), p('Calculation', 'calculation', C.CALC),
+        p('Percentage of', 'percentageOf', ['None', 'GrandTotal']), ...body('Measure Expression', 'measureExpression')]]];
+      case 'crosstabParameter': return [['Parâmetro do crosstab', [p('Name', 'name'), p('Class', 'class', 'list', S.CLASSES), ...body('Value Expression', 'parameterValueExpression')]]];
+      case 'cellContents': {
+        const cell = Canvas.layout.bands.find((b) => b.node === node);
+        const sizes = (cell?.tracks || []).map((t) => ({ label: t.axis === 'x' ? 'Width' : 'Height', type: 'track', track: Canvas.layout.grid.tracks[t.index] }));
+        return [[cell?.label || 'Célula', [...sizes, p('Backcolor', 'backcolor', 'color'), p('Mode', 'mode', ['Opaque', 'Transparent']),
+          p('Style', 'style', [...new Set(all(App.draft.report, 'style').map((s) => get(s, 'name')))])]], ['Bordas', border([])]];
+      }
       case 'style': return [
         ['Style', [p('Name', 'name'), p('Default style', 'isDefault', 'bool'), p('Parent style', 'style'), p('Mode', 'mode', ['Opaque', 'Transparent']), p('Forecolor', 'forecolor', 'color'), p('Backcolor', 'backcolor', 'color')]],
         ['Texto', [p('Font', 'fontName', 'list', FONTS), p('Size', 'fontSize', 'int'), p('Bold', 'isBold', 'bool'), p('Italic', 'isItalic', 'bool'), p('Underline', 'isUnderline', 'bool'), p('Horizontal', 'hAlign', H), p('Vertical', 'vAlign', V), p('Pattern', 'pattern')]],
@@ -161,13 +223,30 @@
       ['Aparência', [re('Forecolor', 'forecolor', 'color'), re('Backcolor', 'backcolor', 'color'), re('Mode', 'mode', ['Opaque', 'Transparent']),
         re('Style', 'style', [...new Set(all(App.draft.report, 'style').map((s) => get(s, 'name')))])]]
     ];
+    if (node.name === 'crosstab') {
+      const data = 'crosstabDataset/dataset';
+      const run = App.resolve(node, `${data}/datasetRun`);
+      const source = kid(run, 'dataSourceExpression') ? ['Data Source Expression', 'dataSourceExpression'] : ['Connection Expression', 'connectionExpression'];
+      const d = (label, attr, type, options) => prop(label, data, attr, type, options);
+      out.unshift(['Crosstab', [...(App.ct ? [] : [action('Editar células…', () => App.openCrosstab(node.path))]),
+        p('Repeat column headers', 'isRepeatColumnHeaders', 'bool'), p('Repeat row headers', 'isRepeatRowHeaders', 'bool'), p('Column break offset', 'columnBreakOffset', 'int'),
+        p('Run direction', 'runDirection', ['LTR', 'RTL']), p('Ignore width', 'ignoreWidth', 'bool')]],
+      ['Dados', [prop('Sub dataset', `${data}/datasetRun`, 'subDataset', all(App.draft.report, 'subDataset').map((s) => get(s, 'name'))),
+        ...(run ? body(source[0], `${data}/datasetRun/${source[1]}`) : []), prop('Data pre sorted', 'crosstabDataset', 'isDataPreSorted', 'bool'),
+        d('Reset type', 'resetType', RESET), d('Reset group', 'resetGroup'), d('Increment type', 'incrementType', RESET), d('Increment group', 'incrementGroup'),
+        ...body('Increment When Expression', `${data}/incrementWhenExpression`)]]);
+    }
     if (node.name === 'staticText') out.unshift(['Static Text', body('Text', 'text')]);
     if (node.name === 'textField') out.unshift(['Text Field', [...body('Text Field Expression', 'textFieldExpression', S.TEXT_CLASSES),
       p('Pattern', 'pattern', 'list', ['dd/MM/yyyy', 'dd/MM/yyyy HH:mm', 'HH:mm', '#,##0', '#,##0.00', '¤ #,##0.00', '#,##0.00 %']),
       p('Blank when null', 'isBlankWhenNull', 'bool'), p('Stretch with overflow', 'isStretchWithOverflow', 'bool'), p('Evaluation time', 'evaluationTime', EVAL), p('Evaluation group', 'evaluationGroup')]]);
     if (node.name === 'image') out.unshift(['Image', [...body('Image Expression', 'imageExpression', ['java.lang.String', 'java.io.InputStream', 'java.net.URL', 'java.io.File', 'java.awt.Image']),
       p('Scale image', 'scaleImage', ['Clip', 'FillFrame', 'RetainShape', 'RealHeight', 'RealSize']), p('Horizontal', 'hAlign', H.slice(0, 3)), p('Vertical', 'vAlign', V), p('On error', 'onErrorType', ['Error', 'Blank', 'Icon']), p('Using cache', 'isUsingCache', 'bool')]]);
-    if (node.name === 'subreport') out.unshift(['Subreport', [...body('Subreport Expression', 'subreportExpression'), ...body('Connection Expression', 'connectionExpression')]]);
+    if (node.name === 'subreport') {
+      const params = node.kids.flatMap((k, i) => k.name === 'subreportParameter' ? [{ ...App.subreportParam(node.path, i), type: 'param', index: i }] : []);
+      out.unshift(['Subreport', [...body('Subreport Expression', 'subreportExpression'), ...body('Connection Expression', 'connectionExpression')]],
+        [`Parameters (${params.length})`, [...params, { label: 'Adicionar parâmetro', type: 'addParam' }]]);
+    }
     if (node.name === 'line') out.unshift(['Line', [p('Direction', 'direction', ['TopDown', 'BottomUp'])]]);
     if (node.name === 'break') out.unshift(['Break', [p('Type', 'type', ['Page', 'Column'])]]);
     if (node.name === 'rectangle') out.unshift(['Rectangle', [p('Radius', 'radius', 'int')]]);
@@ -199,7 +278,7 @@
     // seleção múltipla: só as propriedades comuns
     for (const node of nodes.slice(1)) {
       const shared = new Set(spec(node).flatMap(([, list]) => list.map(key)));
-      groups = groups.map(([title, list]) => [title, list.filter((p) => shared.has(key(p)) && p.type !== 'body')]).filter(([, list]) => list.length);
+      groups = groups.map(([title, list]) => [title, list.filter((p) => shared.has(key(p)) && !['body', 'param', 'addParam', 'action', 'track'].includes(p.type))]).filter(([, list]) => list.length);
     }
     const title = nodes.length > 1 ? `${nodes.length} itens` : nodes[0].name;
     const sections = groups.map(([name, list]) => {
@@ -213,6 +292,20 @@
 
   function control(p, nodes) {
     const paths = nodes.map((n) => n.path);
+    if (p.type === 'addParam') {
+      return h('label', { class: 'prop' }, h('span', {}, ''), h('button', { onclick: () => App.addSubreportParam(paths[0]) }, '+ Adicionar parâmetro'));
+    }
+    if (p.type === 'action') return h('label', { class: 'prop' }, h('span', {}, ''), h('button', { onclick: p.run }, p.label));
+    if (p.type === 'track') {
+      return h('label', { class: 'prop' }, h('span', { title: p.label }, p.label), h('input', { type: 'number', min: '1', value: p.track.size,
+        onchange: (e) => { const v = Math.round(+e.target.value); if (v > 0) App.trackSize(p.track, v); properties(); } }));
+    }
+    if (p.type === 'param') {
+      const value = content(App.resolve(nodes[0], p.route));
+      return h('label', { class: 'prop' }, h('span', { title: p.label }, p.label), h('span', { class: 'pair' },
+        h('button', { class: 'body', title: value, onclick: () => App.editSubreportParam(paths[0], p.index) }, h('span', {}, value || '(vazio)'), '…'),
+        h('button', { class: 'add', title: `Excluir o parâmetro ${p.label}`, onclick: () => App.removeSubreportParam(paths[0], p.index) }, '×')));
+    }
     const values = nodes.map((node) => {
       const target = App.resolve(node, p.route);
       return p.attr ? get(target, p.attr) : content(target);
@@ -251,7 +344,7 @@
     return h('label', { class: 'prop' }, h('span', { title: p.label }, p.label), input);
   }
 
-  function dialog({ title, value = '', multiline = false, expression = false, onSave }) {
+  function dialog({ title, value = '', multiline = false, expression = false, scope, onSave }) {
     const before = document.activeElement;
     const input = multiline ? h('textarea', { spellcheck: 'false' }) : h('input', { type: 'text' });
     input.value = value;
@@ -260,7 +353,7 @@
     const accept = () => { const v = input.value; close(); onSave(v); };
     const main = h('div', { class: 'dialog-main' }, input);
     if (expression) {
-      main.append(h('div', { class: 'symbols' }, ...Object.entries(KINDS).flatMap(([kind, [, letter]]) => symbols(kind).map(({ name }) =>
+      main.append(h('div', { class: 'symbols' }, ...Object.entries(KINDS).flatMap(([kind, [, letter]]) => symbols(kind, scope).map(({ name }) =>
         h('button', { onclick: () => { input.setRangeText(`$${letter}{${name}}`, input.selectionStart, input.selectionEnd, 'end'); input.focus(); } },
           h('span', { class: `icon ${kind}` }, letter), name)))));
     }
@@ -274,5 +367,30 @@
     input.focus();
   }
 
-  window.Panels = { tree, highlight, palette, properties, dialog };
+  // diálogo com vários campos; `options` vira uma lista de escolha
+  function form({ title, fields, onSave }) {
+    const before = document.activeElement;
+    const inputs = fields.map((f) => {
+      const el = f.options ? h('select', {}, ...f.options.map((o) => h('option', { value: o }, o))) : h('input', { type: f.type || 'text' });
+      if (f.type === 'checkbox') el.checked = !!f.value;
+      else if (f.value !== undefined) el.value = f.value;
+      return el;
+    });
+    const box = h('dialog', {});
+    const close = () => { box.close(); box.remove(); before?.focus?.(); };
+    const accept = () => {
+      const values = Object.fromEntries(fields.map((f, i) => [f.key, f.type === 'checkbox' ? inputs[i].checked : inputs[i].value]));
+      close();
+      onSave(values);
+    };
+    box.append(h('h3', {}, title), ...fields.map((f, i) => h('label', { class: 'prop' }, h('span', {}, f.label), inputs[i])),
+      h('footer', {}, h('button', { onclick: close }, 'Cancelar'), h('button', { class: 'primary', onclick: accept }, 'OK')));
+    box.addEventListener('cancel', (e) => { e.preventDefault(); close(); });
+    box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.target.matches('button')) { e.preventDefault(); accept(); } });
+    document.body.append(box);
+    box.showModal();
+    inputs[0].focus();
+  }
+
+  window.Panels = { tree, highlight, palette, properties, dialog, form };
 })();
