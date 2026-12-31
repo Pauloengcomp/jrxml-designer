@@ -42,9 +42,8 @@ function h(tag, props, ...children) {
     const index = C.list(App.draft.report).findIndex((n) => n.path === path);
     if (index < 0) return;
     setCrosstab(index, [path]);
-    const used = C.geometry(App.ct).width;
-    const width = int(get(kid(App.ct, 'reportElement'), 'width'));
-    App.status(used > width ? `Atenção: as células somam ${used} de largura e o crosstab tem ${width}.` : 'Editando o crosstab. Esc volta ao relatório.');
+    App.status('Editando o crosstab. Esc volta ao relatório.');
+    warnWidth();
   };
   App.closeCrosstab = () => App.ct && setCrosstab(null, [App.ct.path]);
 
@@ -79,7 +78,7 @@ function h(tag, props, ...children) {
     const grid = watched === null ? null : C.geometry(C.list(App.draft.report)[watched]);
     try {
       picked = change(next);
-      if (grid && next.text !== before && C.list(next.report)[watched]) C.refit(next, C.list(next.report)[watched].path, grid);
+      if (grid && !next.fitted && next.text !== before && C.list(next.report)[watched]) C.refit(next, C.list(next.report)[watched].path, grid);
     } catch (e) { App.status(`Não foi possível alterar: ${e.message}`); return; }
     if (next.text === before) return;
     App.draft = next;
@@ -111,7 +110,9 @@ function h(tag, props, ...children) {
     if (p.attr === 'totalPosition') return commit((d) => {
       for (const path of paths) {
         const g = d.at(path);
-        C.setTotal(d, g.parent.path, C.axisOf(g), get(g, 'name'), value);
+        const change = () => C.setTotal(d, g.parent.path, C.axisOf(g), get(g, 'name'), value);
+        if (C.axisOf(g) === 'x') C.relabel(d, g.parent.path, change);
+        else change();
       }
     });
     if (p.attr === 'subDataset') return commit((d) => {
@@ -273,16 +274,26 @@ function h(tag, props, ...children) {
   const names = (fields) => fields.map((f) => f.name);
   const badName = (name) => /[{}"<>]/.test(name);
 
+  const AUTO = 'Automático';
+  const calculation = (value, field) => (value !== AUTO ? value : C.NUMERIC.includes(field.cls) ? 'Sum' : 'Count');
+  function warnWidth() {
+    if (!App.ct) return;
+    const used = C.needed(App.ct);
+    const width = int(get(kid(App.ct, 'reportElement'), 'width'));
+    if (used > width) App.status(`Atenção: pode não caber na impressão. O recomendado é ${used} de largura, e o crosstab tem ${width}. Reduza colunas ou aumente o crosstab.`);
+  }
+
   App.addGroup = (axis) => {
     const fields = fieldOptions(C.dataset(App.draft.report, App.ct));
     if (!fields.length) return App.status('O conjunto de dados do crosstab não tem fields.');
     Panels.form({
-      title: axis === 'y' ? 'Novo grupo de linha' : 'Novo grupo de coluna',
+      title: axis === 'y' ? 'Novo subgrupo de linha' : 'Novo subgrupo de coluna',
       fields: [{ key: 'field', label: 'Campo', options: names(fields) }, { key: 'name', label: 'Nome (opcional)' }, { key: 'total', label: 'Com total', type: 'checkbox', value: true }],
       onSave: (v) => {
         if (badName(v.name)) return App.status('O nome não pode ter { } " < >.');
         const field = pick(fields, v.field);
-        commit((d) => [C.addGroup(d, App.ct.path, axis, { name: C.unique(App.ct, v.name.trim() || field.name), expr: `$F{${field.name}}`, cls: field.cls, total: v.total })]);
+        commit((d) => [C.addGroup(d, App.ct.path, axis, { name: C.unique(App.ct, v.name.trim() || field.name), expr: `$F{${field.name}}`, cls: field.cls, total: v.total, title: field.name })]);
+        warnWidth();
       }
     });
   };
@@ -292,13 +303,23 @@ function h(tag, props, ...children) {
     if (!fields.length) return App.status('O conjunto de dados do crosstab não tem fields.');
     Panels.form({
       title: 'Nova medida',
-      fields: [{ key: 'field', label: 'Campo', options: names(fields) }, { key: 'calculation', label: 'Cálculo', options: C.CALC, value: 'Count' }, { key: 'name', label: 'Nome (opcional)' }],
+      fields: [{ key: 'field', label: 'Campo', options: names(fields) }, { key: 'calculation', label: 'Cálculo', options: [AUTO, ...C.CALC] }, { key: 'name', label: 'Nome (opcional)' },
+        { key: 'title', label: 'Título (opcional)' }, { key: 'show', label: 'Criar coluna nas células', type: 'checkbox', value: true }],
       onSave: (v) => {
         if (badName(v.name)) return App.status('O nome não pode ter { } " < >.');
         const field = pick(fields, v.field);
         const before = App.draft.text;
-        commit((d) => [C.addMeasure(d, App.ct.path, { name: C.unique(App.ct, v.name.trim() || `${field.name}Measure`), expr: `$F{${field.name}}`, cls: field.cls, calculation: v.calculation })]);
-        if (App.draft.text !== before) App.status('Medida criada. Arraste-a do inspector para as células.');
+        const calc = calculation(v.calculation, field);
+        const name = C.unique(App.ct, v.name.trim() || `${field.name}Measure`);
+        commit((d) => {
+          const { path } = App.ct;
+          C.addMeasure(d, path, { name, expr: `$F{${field.name}}`, cls: field.cls, calculation: calc });
+          if (v.show) C.addValue(d, path, { name, cls: C.measureClass(calc, field.cls), title: v.title.trim() || field.name });
+          return [all(d.at(path), 'measure').pop().path];
+        });
+        if (App.draft.text === before) return;
+        App.status(v.show ? 'Medida criada em todas as células.' : 'Medida criada. Arraste-a do inspector para as células.');
+        warnWidth();
       }
     });
   };
@@ -315,7 +336,13 @@ function h(tag, props, ...children) {
     }
   });
 
-  App.moveGroup = (path, step) => commit((d) => [C.moveGroup(d, path, step)]);
+  App.moveGroup = (path, step) => commit((d) => {
+    const node = d.at(path);
+    if (node.name === 'rowGroup') return [C.moveGroup(d, path, step)];
+    const name = get(node, 'name');
+    C.relabel(d, App.ct.path, () => C.moveGroup(d, path, step));
+    return [all(d.at(App.ct.path), 'columnGroup').find((g) => get(g, 'name') === name).path];
+  });
   App.createCell = (key) => commit((d) => [C.ensureCell(d, App.ct.path, key)]);
 
   App.trackSize = (track, wanted) => {
@@ -323,6 +350,7 @@ function h(tag, props, ...children) {
     const size = Math.max(min, wanted);
     if (wanted < min) App.status(`Tamanho mínimo: ${min}, por causa dos elementos.`);
     commit((d) => C.setTrack(d, App.ct.path, track, size));
+    warnWidth();
   };
 
   function newCrosstab(data, host, p) {
@@ -337,8 +365,10 @@ function h(tag, props, ...children) {
       const opened = App.draft.text;
       Panels.form({
         title: 'Novo crosstab',
-        fields: [{ key: 'row', label: 'Linhas', options }, { key: 'column', label: 'Colunas', options, value: options[1] },
-          { key: 'measure', label: 'Medida', options, value: (numeric || fields[0]).name }, { key: 'calculation', label: 'Cálculo', options: C.CALC, value: numeric ? 'Sum' : 'Count' },
+        fields: [
+          { key: 'rows', label: 'Linhas', hint: 'O primeiro é o grupo principal; os seguintes são subgrupos.', type: 'list', options: [options], value: [[options[0]]], min: 1 },
+          { key: 'columns', label: 'Colunas', hint: 'Cada valor do campo vira uma coluna. Sem nenhum, ficam só as colunas de valores.', type: 'list', options: [options], value: options[1] ? [[options[1]]] : [], min: 0 },
+          { key: 'measures', label: 'Valores', hint: 'Cada item vira uma coluna de valor.', type: 'list', options: [options, [AUTO, ...C.CALC]], value: [[(numeric || fields[0]).name, AUTO]], min: 1 },
           { key: 'total', label: 'Com totais', type: 'checkbox', value: true }],
         onSave: (v) => {
           if (App.draft.text !== opened) return App.status('O relatório mudou enquanto o diálogo estava aberto. Tente novamente.');
@@ -346,7 +376,8 @@ function h(tag, props, ...children) {
           commit((d) => {
             const y = Math.max(0, Math.round(p.y - host.y));
             const made = C.build(d, host.node.path, { x: 0, y, w: host.w }, {
-              subDataset, row: pick(fields, v.row), column: pick(fields, v.column), measure: pick(fields, v.measure), calculation: v.calculation, total: v.total });
+              subDataset, rows: v.rows.map(([f]) => pick(fields, f)), columns: v.columns.map(([f]) => pick(fields, f)),
+              measures: v.measures.map(([f, calc]) => ({ field: pick(fields, f), calculation: calculation(calc, pick(fields, f)) })), total: v.total });
             if (host.node.name === 'band') grow(d, host.band, y + made.height);
             path = made.path;
             return [path];
@@ -502,6 +533,8 @@ function h(tag, props, ...children) {
         return commit((d) => {
           const n = d.at(parts[0].path);
           if (n.name === 'cellContents') C.removeCell(d, n);
+          else if (n.name === 'measure') C.removeMeasure(d, n.path);
+          else if (n.name === 'columnGroup') C.relabel(d, n.parent.path, () => C.remove(d, d.at(n.parent.path).kids.find((k) => k.name === 'columnGroup' && get(k, 'name') === get(n, 'name')).path));
           else C.remove(d, n.path);
           return [App.ct.path];
         });

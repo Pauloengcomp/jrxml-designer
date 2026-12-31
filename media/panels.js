@@ -370,26 +370,47 @@
   // diálogo com vários campos; `options` vira uma lista de escolha
   function form({ title, fields, onSave }) {
     const before = document.activeElement;
+    // lista de escolhas que cresce: cada linha tem um ou mais selects
+    const listing = (f) => {
+      const rows = h('div', { class: 'choices' });
+      const sync = () => rows.querySelectorAll('.add').forEach((b) => { b.disabled = rows.children.length <= f.min; });
+      const add = (values = []) => {
+        const line = h('span', { class: 'pair' }, ...f.options.map((list, i) => {
+          const el = h('select', {}, ...list.map((o) => h('option', { value: o }, o)));
+          el.value = values[i] ?? list[0];
+          return el;
+        }), h('button', { class: 'add', title: 'Remover', onclick: () => { line.remove(); sync(); } }, '×'));
+        rows.append(line);
+        sync();
+      };
+      // sugere o próximo campo ainda não usado
+      const next = () => f.options[0].find((o) => ![...rows.children].some((r) => r.firstChild.value === o));
+      f.value.forEach(add);
+      const el = h('div', { class: 'listing' }, rows, h('button', { class: 'more', onclick: () => add([next()]) }, '+ Adicionar'), h('small', {}, f.hint));
+      el.read = () => [...rows.children].map((r) => [...r.querySelectorAll('select')].map((s) => s.value));
+      return el;
+    };
     const inputs = fields.map((f) => {
+      if (f.type === 'list') return listing(f);
       const el = f.options ? h('select', {}, ...f.options.map((o) => h('option', { value: o }, o))) : h('input', { type: f.type || 'text' });
       if (f.type === 'checkbox') el.checked = !!f.value;
       else if (f.value !== undefined) el.value = f.value;
       return el;
     });
-    const box = h('dialog', {});
+    const box = h('dialog', { class: fields.some((f) => f.type === 'list') ? 'wide' : '' });
     const close = () => { box.close(); box.remove(); before?.focus?.(); };
     const accept = () => {
-      const values = Object.fromEntries(fields.map((f, i) => [f.key, f.type === 'checkbox' ? inputs[i].checked : inputs[i].value]));
+      const values = Object.fromEntries(fields.map((f, i) => [f.key, f.type === 'list' ? inputs[i].read() : f.type === 'checkbox' ? inputs[i].checked : inputs[i].value]));
       close();
       onSave(values);
     };
-    box.append(h('h3', {}, title), ...fields.map((f, i) => h('label', { class: 'prop' }, h('span', {}, f.label), inputs[i])),
+    box.append(h('h3', {}, title), ...fields.map((f, i) => h(f.type === 'list' ? 'div' : 'label', { class: `prop ${f.type === 'list' ? 'top' : ''}` }, h('span', {}, f.label), inputs[i])),
       h('footer', {}, h('button', { onclick: close }, 'Cancelar'), h('button', { class: 'primary', onclick: accept }, 'OK')));
     box.addEventListener('cancel', (e) => { e.preventDefault(); close(); });
     box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.target.matches('button')) { e.preventDefault(); accept(); } });
     document.body.append(box);
     box.showModal();
-    inputs[0].focus();
+    box.querySelector('select, input').focus();
   }
 
   window.Panels = { tree, highlight, palette, properties, dialog, form };

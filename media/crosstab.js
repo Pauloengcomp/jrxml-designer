@@ -10,6 +10,8 @@
     y: { group: 'rowGroup', size: 'height', total: 'rowTotalGroup', header: 'crosstabRowHeader', totalHeader: 'crosstabTotalRowHeader', headerSize: 'width' }
   };
   const axisOf = (group) => (group.name === 'rowGroup' ? 'y' : 'x');
+  // de baixo para cima, para que uma exclusão não desloque os próximos caminhos
+  const descending = (paths) => paths.slice().sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
   const FORBIDDEN = /<(?:[\w.-]+:)?(subreport|crosstab|break|\w*Chart)[\s/>]/;
   const NUMERIC = ['Byte', 'Double', 'Float', 'Integer', 'Long', 'Short', 'Number'].map((x) => `java.lang.${x}`).concat('java.math.BigDecimal');
   const CALC = ['Nothing', 'Count', 'DistinctCount', 'Sum', 'Average', 'Lowest', 'Highest', 'StandardDeviation', 'Variance', 'First'];
@@ -101,6 +103,16 @@
     return { cells, tracks, width, height };
   }
 
+  // largura segura para imprimir: em grupos aninhados, o JasperReports 4.0.2 exige que detalhe e total caibam juntos
+  function needed(ct) {
+    if (get(ct, 'ignoreWidth') === 'true') return 0;
+    const { tracks } = geometry(ct);
+    const cols = tracks.filter((t) => t.axis === 'x');
+    const heads = cols.filter((t) => t.kind === 'group').reduce((sum, t) => sum + t.size, 0);
+    const size = (test) => Math.max(0, ...cols.filter((t) => t.kind === 'cell' && test(t)).map((t) => t.size));
+    return heads + size((t) => !t.name) + size((t) => t.name);
+  }
+
   function ensureCell(d, ctPath, key) {
     const cell = geometry(d.at(ctPath)).cells.find((c) => c.key === key);
     if (cell.node) return cell.node.path;
@@ -124,6 +136,18 @@
 
   const DARK = '#D9E2EC';
   const TOTAL = '#E6E6E6';
+  function write(d, path, box, type, options, { align = 'Left', bold } = {}) {
+    const el = d.insert(path, S.create(type, box, options));
+    const pad = d.ensure(el, 'box', S.ORDER[type]);
+    d.attr(pad, 'leftPadding', 3);
+    // o JasperReports 4.0.2 desloca o texto à direita pelo leftPadding; 6 deixa 3 de respiro
+    d.attr(pad, 'rightPadding', 6);
+    const text = kid(d.at(el), 'textElement').path;
+    d.attr(text, 'textAlignment', align);
+    d.attr(text, 'verticalAlignment', 'Middle');
+    if (bold) d.attr(d.ensure(text, 'font', S.ORDER.textElement), 'isBold', 'true');
+  }
+
   // cria a célula já com borda e um texto ocupando todo o espaço
   function fill(d, ctPath, key, type, options, { back, align = 'Left', bold } = {}) {
     const path = ensureCell(d, ctPath, key);
@@ -133,14 +157,7 @@
     d.attr(pen, 'lineWidth', '0.5');
     d.attr(pen, 'lineColor', '#000000');
     if (back) { d.attr(path, 'backcolor', back); d.attr(path, 'mode', 'Opaque'); }
-    const el = d.insert(path, S.create(type, { x: 0, y: 0, w: cell.w, h: cell.h }, options));
-    const pad = d.ensure(el, 'box', S.ORDER[type]);
-    d.attr(pad, 'leftPadding', 3);
-    d.attr(pad, 'rightPadding', 3);
-    const text = kid(d.at(el), 'textElement').path;
-    d.attr(text, 'textAlignment', align);
-    d.attr(text, 'verticalAlignment', 'Middle');
-    if (bold) d.attr(d.ensure(text, 'font', S.ORDER.textElement), 'isBold', 'true');
+    write(d, path, { x: 0, y: 0, w: cell.w, h: cell.h }, type, options, { align, bold });
   }
   const keyOf = (...parts) => parts.join('\u0001');
 
@@ -168,7 +185,7 @@
       if (inner) { d.attr(inner.path, 'backcolor', TOTAL); d.attr(inner.path, 'mode', 'Opaque'); }
     }
     if (!kid(kid(group(), a.totalHeader), 'cellContents')) {
-      fill(d, ctPath, keyOf('total', axis, name), 'staticText', { text: `Total ${name}` }, { back: TOTAL, bold: true });
+      fill(d, ctPath, keyOf('total', axis, name), 'staticText', { text: `Total ${/^\s*\$F\{([^}]+)\}\s*$/.exec(content(kid(kid(group(), 'bucket'), 'bucketExpression')))?.[1] ?? name}` }, { back: TOTAL, bold: true });
     }
   }
 
@@ -182,14 +199,108 @@
     return name;
   }
 
-  function addGroup(d, ctPath, axis, { name, expr, cls, total }) {
+  const groupOf = (ct, axis, name) => all(ct, AXES[axis].group).find((g) => get(g, 'name') === name);
+  const innermost = (ct) => all(ct, 'columnGroup').pop();
+  const cellBy = (grid, ...key) => grid.cells.find((c) => c.key === keyOf(...key));
+  const direct = (cell, tag) => (cell?.node ? S.elements(cell.node).filter((e) => !tag || e.name === tag) : []);
+
+  // Títulos dos valores: textos fixos no pé do cabeçalho da coluna mais interna, alinhados aos campos do detalhe
+  function titleRow(ct) {
+    const grid = geometry(ct);
+    const cell = cellBy(grid, 'group', 'x', get(innermost(ct), 'name'));
+    const values = direct(cellBy(grid, 'data', '', ''), 'textField').map(rect);
+    const items = direct(cell, 'staticText').filter((e) => { const r = rect(e); return r.h > 0 && r.y + r.h === cell.h; });
+    if (!items.length || !values.length || direct(cell, 'textField').some((e) => rect(e).y + rect(e).h === cell.h)) return null;
+    const rects = items.map(rect);
+    if (!rects.every((r) => r.h === rects[0].h && values.some((v) => v.x === r.x))) return null;
+    return { h: rects[0].h, alone: rects[0].y === 0, paths: items.map((e) => e.path) };
+  }
+  const titlesIn = (cell, h) => direct(cell, 'staticText').filter((e) => { const r = rect(e); return r.h === h && r.y > 0 && r.y + r.h === cell.h; });
+  const totalHeads = (grid) => grid.cells.filter((c) => c.kind === 'total' && c.a === 'x' && c.node && c.w > 0);
+
+  function growTitles(d, ctPath, h) {
+    const before = geometry(d.at(ctPath));
+    const name = get(innermost(d.at(ctPath)), 'name');
+    const track = before.tracks.find((t) => t.axis === 'y' && t.kind === 'group' && t.name === name);
+    setTrack(d, ctPath, track, track.size + h);
+    return before;
+  }
+
+  // Mexe nos grupos de coluna sem perder os títulos: tira a faixa, faz a mudança e a recoloca no novo grupo interno
+  function relabel(d, ctPath, change) {
+    const row = titleRow(d.at(ctPath));
+    const step = (run, stretch) => { const before = geometry(d.at(ctPath)); run(); refit(d, ctPath, before, stretch); };
+    d.fitted = true;
+    if (!row) return step(change);
+    const old = geometry(d.at(ctPath));
+    const constant = row.alone ? get(innermost(d.at(ctPath)), 'name') : null;
+    const items = row.paths.map((p) => ({ xml: d.source(p) }));
+    const had = new Set(totalHeads(old).filter((c) => titlesIn(c, row.h).length).map((c) => c.key));
+    const known = new Set(old.cells.map((c) => c.key));
+    const count = all(d.at(ctPath), 'columnGroup').length;
+    if (row.alone) {
+      step(change);
+      // a coluna fixa só existia para segurar os títulos: sai quando entra uma coluna de verdade
+      const now = all(d.at(ctPath), 'columnGroup');
+      const fixed = groupOf(d.at(ctPath), 'x', constant);
+      if (now.length <= count || !fixed || get(innermost(d.at(ctPath)), 'name') === constant || !/^\s*"[^"]*"\s*$/.test(content(kid(kid(fixed, 'bucket'), 'bucketExpression')))) return;
+      step(() => remove(d, fixed.path));
+    } else {
+      const doomed = row.paths.concat(totalHeads(old).flatMap((c) => titlesIn(c, row.h).map((e) => e.path)));
+      step(() => {
+        descending(doomed).forEach((p) => d.remove(p));
+        const track = old.tracks.find((t) => t.axis === 'y' && t.kind === 'group' && t.name === get(innermost(d.at(ctPath)), 'name'));
+        setTrack(d, ctPath, track, track.size - row.h);
+      });
+      step(change);
+    }
+    const wanted = (c) => c.node && c.w > 0 && ((c.kind === 'group' && c.a === 'x' && c.b === get(innermost(d.at(ctPath)), 'name'))
+      || (c.kind === 'total' && c.a === 'x' && (had.has(c.key) || !known.has(c.key))));
+    const before = growTitles(d, ctPath, row.h);
+    refit(d, ctPath, before, (c, axis) => axis === 'x' || !wanted(c));
+    for (const key of geometry(d.at(ctPath)).cells.filter(wanted).map((c) => c.key)) {
+      const cell = geometry(d.at(ctPath)).cells.find((c) => c.key === key);
+      if (titlesIn(cell, row.h).length) continue;
+      for (const { xml } of items) {
+        const at = d.insert(cell.node.path, xml);
+        d.attr(rect(d.at(at)).re, 'y', cell.h - row.h);
+        clamp(d, at, cell);
+      }
+    }
+  }
+
+  function addGroup(d, ctPath, axis, options) {
+    const { name, expr, cls, total, title, fixed } = options;
     const a = AXES[axis];
-    const ct = d.at(ctPath);
-    const xml = `<${a.group} name="${J.attrText(name)}" ${a.headerSize}="${axis === 'x' ? 20 : 100}">\n\t<bucket>\n\t\t<bucketExpression class="${J.attrText(cls)}">${J.cdata(expr)}</bucketExpression>\n\t</bucket>\n</${a.group}>`;
-    const path = d.insert(ctPath, xml, position(ct, a.group, S.ORDER.crosstab));
-    fill(d, ctPath, keyOf('group', axis, name), 'textField', { expr: `$V{${name}}`, cls }, { back: DARK, align: axis === 'x' ? 'Center' : 'Left' });
-    if (total) setTotal(d, ctPath, axis, name, 'End');
-    return path;
+    const run = () => {
+      const xml = `<${a.group} name="${J.attrText(name)}" ${a.headerSize}="${axis === 'x' ? 20 : 100}">\n\t<bucket>\n\t\t<bucketExpression class="${J.attrText(cls)}">${J.cdata(expr)}</bucketExpression>\n\t</bucket>\n</${a.group}>`;
+      d.insert(ctPath, xml, position(d.at(ctPath), a.group, S.ORDER.crosstab));
+      const style = { back: DARK, align: fixed ? 'Right' : axis === 'x' ? 'Center' : 'Left', bold: !!fixed };
+      if (fixed) fill(d, ctPath, keyOf('group', axis, name), 'staticText', { text: fixed }, style);
+      else fill(d, ctPath, keyOf('group', axis, name), 'textField', { expr: `$V{${name}}`, cls }, style);
+      if (total) setTotal(d, ctPath, axis, name, 'End');
+    };
+    if (axis === 'x') relabel(d, ctPath, run);
+    else {
+      const before = geometry(d.at(ctPath));
+      const corner = cellBy(before, 'header', '', '');
+      const heads = before.tracks.filter((t) => t.axis === 'x' && t.kind === 'group');
+      const texts = direct(corner);
+      // canto com um título por grupo de linha: o novo grupo ganha o dele
+      const titled = title && heads.length > 0 && texts.length === heads.length && texts.every((e, i) => e.name === 'staticText' && rect(e).x === heads[i].at && rect(e).w === heads[i].size);
+      run();
+      refit(d, ctPath, before, (c, along) => !(titled && c.kind === 'header' && along === 'x'));
+      if (titled) {
+        const cell = cellBy(geometry(d.at(ctPath)), 'header', '', '');
+        const at = d.insert(cell.node.path, d.source(direct(cell).pop().path));
+        const re = rect(d.at(at)).re;
+        d.attr(re, 'x', corner.w);
+        d.attr(re, 'width', cell.w - corner.w);
+        d.body(kid(d.at(at), 'text').path, title);
+      }
+      d.fitted = true;
+    }
+    return groupOf(d.at(ctPath), axis, name).path;
   }
 
   const measureClass = (calculation, cls) => (['Count', 'DistinctCount'].includes(calculation) ? 'java.lang.Integer' : cls);
@@ -199,19 +310,142 @@
       position(d.at(ctPath), 'measure', S.ORDER.crosstab));
   }
 
-  // insere um crosstab completo: um grupo de linha, um de coluna, uma medida e os totais
-  function build(d, hostPath, { x, y, w }, { subDataset, row, column, measure, calculation, total }) {
+  const plainTitle = (el) => {
+    const v = content(kid(el, 'textFieldExpression')).match(/\$V\{([^}]+)\}/);
+    return v ? v[1].replace(/Measure(_\d+)?$/, '') : 'Valor';
+  };
+
+  // mostra a medida como mais uma coluna de valor em todas as células de dados, com título no cabeçalho
+  function addValue(d, ctPath, { name, cls, title }) {
+    const grid = geometry(d.at(ctPath));
+    const values = direct(cellBy(grid, 'data', '', ''), 'textField');
+    const expression = { expr: `$V{${name}}`, cls };
+    d.fitted = true;
+    if (!values.length) return fill(d, ctPath, keyOf('data', '', ''), 'textField', expression, { align: 'Right' });
+    const width = Math.max(40, rect(values[values.length - 1]).w);
+    let row = titleRow(d.at(ctPath));
+    const inner = keyOf('group', 'x', get(innermost(d.at(ctPath)), 'name'));
+    let targets;
+    if (row) {
+      targets = new Set([inner, ...totalHeads(grid).filter((c) => titlesIn(c, row.h).length).map((c) => c.key)]);
+    } else {
+      row = { h: 20 };
+      const old = values.map((e) => ({ ...rect(e), title: plainTitle(e) }));
+      targets = new Set([inner, ...totalHeads(grid).map((c) => c.key)]);
+      const before = growTitles(d, ctPath, row.h);
+      refit(d, ctPath, before, (c, axis) => axis === 'x' || !targets.has(c.key));
+      for (const key of targets) for (const v of old) {
+        const cell = geometry(d.at(ctPath)).cells.find((c) => c.key === key);
+        write(d, ensureCell(d, ctPath, key), { x: Math.min(v.x, cell.w - 1), y: cell.h - row.h, w: Math.min(v.w, cell.w - v.x), h: row.h }, 'staticText', { text: v.title }, { align: 'Right', bold: true });
+      }
+    }
+    const before = geometry(d.at(ctPath));
+    const isTitle = (c, r) => targets.has(c.key) && r.h === row.h && r.y + r.h === c.h;
+    for (const t of before.tracks) {
+      const sized = t.axis === 'x' && t.kind === 'cell' && t.size > 0
+        && all(d.at(ctPath), 'crosstabCell').some((c) => get(c, 'columnTotalGroup') === t.name && get(c, 'width') !== '');
+      if (sized) setTrack(d, ctPath, t, t.size + width);
+    }
+    refit(d, ctPath, before, (c, axis, r) => axis === 'y' || (c.kind !== 'data' && !isTitle(c, r)));
+    for (const prev of before.cells) {
+      if (!prev.node || (prev.kind !== 'data' && !targets.has(prev.key)) || !prev.w) continue;
+      const cell = geometry(d.at(ctPath)).cells.find((c) => c.key === prev.key);
+      const data = cell.kind === 'data';
+      const model = data ? direct(cell, 'textField').pop() : direct(cell, 'staticText').filter((e) => isTitle(cell, rect(e))).pop();
+      if (cell.w <= prev.w || (!model && direct(cell).length)) continue;
+      if (!model) {
+        write(d, cell.node.path, { x: prev.w, y: 0, w: width, h: cell.h }, 'textField', expression, { align: 'Right' });
+        continue;
+      }
+      // copia a formatação do valor vizinho
+      const at = d.insert(cell.node.path, d.source(model.path));
+      const re = rect(d.at(at)).re;
+      d.attr(re, 'x', prev.w);
+      d.attr(re, 'width', cell.w - prev.w);
+      d.attr(re, 'key', '');
+      if (data) {
+        const known = S.TEXT_CLASSES.includes(cls);
+        const old = get(kid(model, 'textFieldExpression'), 'class');
+        if (old !== cls) d.attr(at, 'pattern', '');
+        const body = kid(d.at(at), 'textFieldExpression').path;
+        d.attr(body, 'class', known ? cls : 'java.lang.String');
+        d.body(body, known ? expression.expr : `String.valueOf(${expression.expr})`);
+      } else d.body(kid(d.at(at), 'text').path, title);
+    }
+  }
+
+  // exclui a medida e, se ela ocupava uma coluna de valor própria, fecha o espaço
+  function removeMeasure(d, path) {
+    const ctPath = d.at(path).parent.path;
+    const ct = d.at(ctPath);
+    const name = get(d.at(path), 'name');
+    const own = (e) => new RegExp(`^\\s*\\$V\\{([^}]+)\\}\\s*$`).exec(content(kid(e, 'textFieldExpression')))?.[1] === name;
+    const grid = geometry(ct);
+    const values = direct(cellBy(grid, 'data', '', ''));
+    const mine = values.filter((e) => e.name === 'textField' && own(e));
+    const slot = mine.length === 1 ? rect(mine[0]) : null;
+    const free = slot && values.length > 1 && values.every((e) => e === mine[0] || rect(e).x + rect(e).w <= slot.x || rect(e).x >= slot.x + slot.w);
+    const row = titleRow(ct);
+    remove(d, path);
+    d.fitted = true;
+    if (!free) return;
+    const heads = row ? [cellBy(grid, 'group', 'x', get(innermost(ct), 'name')), ...totalHeads(grid)].map((c) => c.key) : [];
+    const doomed = [];
+    for (const c of geometry(d.at(ctPath)).cells) {
+      if (c.kind !== 'data' && !heads.includes(c.key)) continue;
+      const list = c.kind === 'data' ? direct(c) : direct(c, 'staticText').filter((e) => rect(e).h === row.h && rect(e).y + row.h === c.h);
+      for (const e of list) {
+        const r = rect(e);
+        if (c.kind !== 'data' && r.x === slot.x) doomed.push(e.path);
+        else if (r.x >= slot.x + slot.w) d.attr(r.re, 'x', r.x - slot.w);
+      }
+    }
+    descending(doomed).forEach((p) => d.remove(p));
+    const before = geometry(d.at(ctPath));
+    for (const t of before.tracks) {
+      const sized = t.axis === 'x' && t.kind === 'cell' && t.size > slot.w && all(d.at(ctPath), 'crosstabCell').some((c) => get(c, 'columnTotalGroup') === t.name && get(c, 'width') !== '');
+      if (sized) setTrack(d, ctPath, t, t.size - slot.w);
+    }
+    refit(d, ctPath, before);
+  }
+
+  // insere um crosstab completo; em `rows` e `columns` o primeiro campo é o grupo de fora e os demais, subgrupos
+  function build(d, hostPath, { x, y, w }, { subDataset, rows, columns, measures, total }) {
     const run = subDataset ? `\n\t<crosstabDataset>\n\t\t<dataset>\n\t\t\t<datasetRun subDataset="${J.attrText(subDataset)}">\n\t\t\t\t<connectionExpression>${J.cdata('$P{REPORT_CONNECTION}')}</connectionExpression>\n\t\t\t</datasetRun>\n\t\t</dataset>\n\t</crosstabDataset>` : '';
-    const path = d.insert(hostPath, `<crosstab>\n\t<reportElement x="${x}" y="${y}" width="${w}" height="20"/>${run}\n\t<crosstabCell width="80" height="20"/>\n</crosstab>`);
+    // o mesmo campo em dois valores: o cálculo diferencia os títulos
+    const label = (m) => (measures.filter((o) => o.field.name === m.field.name).length > 1 ? `${m.field.name} (${m.calculation})` : m.field.name);
+    // largura que comporta o maior título em negrito, sem passar do que o JasperReports consegue imprimir (ver needed)
+    const room = Math.floor((w - 100 * rows.length) / ((columns.length && total ? 2 : 1) * measures.length));
+    const width = Math.min(150, Math.max(40, room), Math.max(80, ...measures.map((m) => Math.ceil(label(m).length * 7) + 12)));
+    const path = d.insert(hostPath, `<crosstab>\n\t<reportElement x="${x}" y="${y}" width="${w}" height="20"/>${run}\n\t<crosstabCell width="${width}" height="20"/>\n</crosstab>`);
     const named = (f, suffix = '') => unique(d.at(path), f.name + suffix);
     const expr = (f) => `$F{${f.name}}`;
-    addGroup(d, path, 'y', { name: named(row), expr: expr(row), cls: row.cls });
-    addGroup(d, path, 'x', { name: named(column), expr: expr(column), cls: column.cls });
-    const name = named(measure, 'Measure');
-    addMeasure(d, path, { name, expr: expr(measure), cls: measure.cls, calculation });
-    fill(d, path, keyOf('header', '', ''), 'staticText', { text: row.name }, { back: DARK, bold: true });
-    fill(d, path, keyOf('data', '', ''), 'textField', { expr: `$V{${name}}`, cls: measureClass(calculation, measure.cls) }, { align: 'Right' });
-    if (total) for (const axis of ['y', 'x']) setTotal(d, path, axis, get(kid(d.at(path), AXES[axis].group), 'name'), 'End');
+    const made = { y: [], x: [] };
+    // sem campo de coluna, um grupo de valor fixo sustenta as colunas de valores
+    if (!columns.length) addGroup(d, path, 'x', { name: named({ name: 'VALORES' }), expr: '"VALORES"', cls: 'java.lang.String', fixed: label(measures[0]) });
+    for (const f of columns) {
+      const name = named(f);
+      addGroup(d, path, 'x', { name, expr: expr(f), cls: f.cls });
+      made.x.push(name);
+    }
+    for (const f of rows) {
+      const name = named(f);
+      addGroup(d, path, 'y', { name, expr: expr(f), cls: f.cls, title: f.name });
+      if (!made.y.length) fill(d, path, keyOf('header', '', ''), 'staticText', { text: f.name }, { back: DARK, bold: true });
+      made.y.push(name);
+    }
+    measures.forEach((m, i) => {
+      const name = named(m.field, 'Measure');
+      const cls = measureClass(m.calculation, m.field.cls);
+      addMeasure(d, path, { name, expr: expr(m.field), cls: m.field.cls, calculation: m.calculation });
+      if (i) return addValue(d, path, { name, cls, title: label(m) });
+      fill(d, path, keyOf('data', '', ''), 'textField', { expr: `$V{${name}}`, cls }, { align: 'Right' });
+      if (total) for (const axis of ['y', 'x']) for (const group of made[axis]) {
+        const before = geometry(d.at(path));
+        setTotal(d, path, axis, group, 'End');
+        refit(d, path, before);
+      }
+    });
     const height = geometry(d.at(path)).height;
     d.attr(kid(d.at(path), 'reportElement').path, 'height', height);
     return { path, height };
@@ -328,7 +562,7 @@
       k.kids.forEach(visit);
     };
     visit(ct);
-    doomed.sort((a, b) => b.localeCompare(a, 'en', { numeric: true })).forEach((p) => d.remove(p));
+    descending(doomed).forEach((p) => d.remove(p));
   }
 
   function removeCell(d, contents) {
@@ -395,15 +629,15 @@
   }
 
   // depois de mudar a grade, ajusta os elementos às células que mudaram de tamanho
-  function refit(d, ctPath, before) {
+  function refit(d, ctPath, before, stretch = () => true) {
     const old = new Map(before.cells.map((c) => [c.key, c]));
     for (const cell of geometry(d.at(ctPath)).cells) {
       const prev = old.get(cell.key);
       if (!cell.node || (prev && prev.w === cell.w && prev.h === cell.h)) continue;
       for (const path of S.elements(cell.node).map((e) => e.path)) {
         const r = rect(d.at(path));
-        if (prev && fills(r, prev).x) d.attr(r.re, 'width', cell.w);
-        if (prev && fills(r, prev).y) d.attr(r.re, 'height', cell.h);
+        if (prev && fills(r, prev).x && stretch(prev, 'x', r)) d.attr(r.re, 'width', cell.w);
+        if (prev && fills(r, prev).y && stretch(prev, 'y', r)) d.attr(r.re, 'height', cell.h);
         clamp(d, path, cell);
       }
     }
@@ -429,7 +663,7 @@
     return inside(n) || (FROM_DATA.includes(n.name) && !!kid(kid(kid(ct, 'crosstabDataset'), 'dataset'), 'datasetRun'));
   }
 
-  const api = { AXES, CALC, NUMERIC, FORBIDDEN, axisOf, list, up, geometry, ensureCell, setTotal, unique, taken, addGroup, addMeasure, build, variables, rename, remove, removeCell, moveGroup, setTrack, minTrack, clamp, refit, dataset, scope, foreign };
+  const api = { AXES, CALC, NUMERIC, FORBIDDEN, axisOf, list, up, geometry, needed, ensureCell, setTotal, relabel, unique, taken, addGroup, addMeasure, addValue, measureClass, removeMeasure, build, variables, rename, remove, removeCell, moveGroup, setTrack, minTrack, clamp, refit, dataset, scope, foreign };
   if (node) module.exports = api;
   else global.C = api;
 })(globalThis);

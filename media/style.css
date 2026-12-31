@@ -123,3 +123,11 @@ aside.minimized > .restore:hover { background: var(--vscode-list-hoverBackground
 .preview .part { position: absolute; display: flex; flex-direction: column; overflow: hidden; outline: 1px dotted #9999; outline-offset: -1px; }
 .preview .label { flex: none; width: 100%; line-height: 1.15; white-space: pre; }
 dialog .prop input[type=checkbox] { width: auto; justify-self: start; }
+dialog.wide { width: 460px; max-height: 90vh; overflow: auto; }
+dialog.wide .prop { grid-template-columns: 30% 70%; }
+.prop.top { align-items: start; padding-top: 6px; padding-bottom: 6px; }
+.listing, .choices { display: flex; flex-direction: column; gap: 4px; }
+.listing .more { align-self: start; padding: 2px 8px; }
+.listing small { color: var(--vscode-descriptionForeground, #777); }
+.listing .add { margin: 0; }
+.listing .add:disabled { opacity: .3; cursor: default; }
